@@ -1,0 +1,2632 @@
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index bdc09b48..298deb57 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -63,6 +63,12 @@
+ #include "ggml-sycl/common.hpp"
+ #include "ggml-sycl/element_wise.hpp"
+ #include "ggml-sycl/fwht.hpp"
++#include "ggml-sycl/dequantize.hpp"
++#include "ggml-sycl/h8/h8.hpp"
++#include "ggml-sycl/h8/h8_fused.hpp"
++#include "ggml-sycl/h8/h8_reg.hpp"
++#include "ggml-sycl/h8/h8_act_reg.hpp"
++#include <map>
+ #include "ggml-sycl/gemm.hpp"
+ #include "ggml-sycl/getrows.hpp"
+ #include "ggml-sycl/mem.hpp"
+@@ -3206,6 +3212,183 @@ catch (sycl::exception const &exc) {
+ static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
+ #endif
+ 
++
++// ---- H8 prompt GEMM (GGML_SYCL_H8=1): int8 DPAS GEMM on Hadamard-rotated operands, see h8/h8.hpp ----
++// For prompt batches (>= GGML_SYCL_H8_MIN_TOKENS tokens) of a dense quantized weight: dequantize to fp16 as the
++// default path does, rotate + quantize + pack the weights and the activations, run inferzero's gemm_xw8 (SPIR-V from
++// GGML_SYCL_H8_DIR, built by h8/build_spv.bat). GGML_SYCL_H8_VARIANT=ref|best. Off by default.
++// quantized weight rows -> packed H8 weights in registers (h8/h8_reg.hpp); the column maxima are computed once per weight.
++// false = type not supported (nothing launched)
++static std::map<std::pair<const void *, int64_t>, float *> g_h8_col;
++static bool ggml_sycl_h8_pack_fused(sycl::queue & q, ggml_type type, const char * W, int64_t N, int64_t K, float * wh, uint32_t * out, bool wgl, int ncg) {
++    const size_t rb = ggml_row_size(type, K);
++    float *& col  = g_h8_col[{ (const void *) W, N }];
++    const bool first = col == nullptr;
++#define H8_REG(QK, QR, FN)                                                                      \
++    {                                                                                           \
++        if (first) {                                                                            \
++            col = sycl::malloc_device<float>(N, q);                                             \
++            q.fill(col, 0.0f, N);                                                               \
++            h8::weights_reg<QK, QR, FN, true>(q, W, rb, col, wh, out, N, K, wgl, ncg);          \
++        }                                                                                       \
++        h8::weights_reg<QK, QR, FN, false>(q, W, rb, col, wh, out, N, K, wgl, ncg);             \
++        return true;                                                                            \
++    }
++    switch (type) {
++        case GGML_TYPE_Q8_0: H8_REG(QK8_0, QR8_0, dequantize_q8_0)
++        case GGML_TYPE_Q4_0: H8_REG(QK4_0, QR4_0, dequantize_q4_0)
++        case GGML_TYPE_Q4_1: H8_REG(QK4_1, QR4_1, dequantize_q4_1)
++        case GGML_TYPE_Q5_0: H8_REG(QK5_0, QR5_0, dequantize_q5_0)
++        case GGML_TYPE_Q5_1: H8_REG(QK5_1, QR5_1, dequantize_q5_1)
++        case GGML_TYPE_IQ4_NL: H8_REG(QK4_NL, 1, dequantize_iq4_nl)
++        case GGML_TYPE_IQ4_XS: H8_REG(QK_K, 1, dequantize_iq4_xs)
++        case GGML_TYPE_IQ3_S: H8_REG(QK_K, 1, dequantize_iq3_s)
++        case GGML_TYPE_IQ3_XXS: H8_REG(QK_K, 1, dequantize_iq3_xxs)
++        case GGML_TYPE_IQ2_S: H8_REG(QK_K, 1, dequantize_iq2_s)
++        case GGML_TYPE_IQ2_XS: H8_REG(QK_K, 1, dequantize_iq2_xs)
++        case GGML_TYPE_IQ2_XXS: H8_REG(QK_K, 1, dequantize_iq2_xxs)
++        case GGML_TYPE_IQ1_S: H8_REG(QK_K, 1, dequantize_iq1_s)
++        case GGML_TYPE_IQ1_M: H8_REG(QK_K, 1, dequantize_iq1_m)
++        default: return false;
++    }
++#undef H8_REG
++}
++
++// the last packed activations: reused when the very next H8 GEMM reads the same input tensor (gate / up)
++struct ggml_sycl_h8_acts {
++    const ggml_tensor * t = nullptr;
++    const float *       x = nullptr;
++    int64_t             M = 0, K = 0;
++    uint32_t *          aq  = nullptr;
++    float *             asc = nullptr;
++    size_t              aq_cap = 0, asc_cap = 0;
++};
++static ggml_sycl_h8_acts g_h8_acts;
++
++struct ggml_sycl_h8_state {
++    bool     tried = false, ok = false;
++    int      min_tokens = 512;
++    int      debug = 0;
++    h8::Gemm gemm;
++    long     calls = 0, fallbacks = 0, fused_calls = 0;
++};
++static ggml_sycl_h8_state g_h8;
++
++static bool ggml_sycl_h8_try(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++                             const char * src0_dd_i, const float * src1_ddf_i, float * dst_dd_i, int64_t row_low, int64_t row_high,
++                             int64_t ncols, int64_t ldc, const queue_ptr & stream) {
++    static const bool want = ggml_sycl_get_env("GGML_SYCL_H8", 0) != 0;
++    if (!want) {
++        return false;
++    }
++    if (!g_h8.tried) {
++        g_h8.tried      = true;
++        g_h8.min_tokens = ggml_sycl_get_env("GGML_SYCL_H8_MIN_TOKENS", 512);
++        g_h8.debug      = ggml_sycl_get_env("GGML_SYCL_H8_DEBUG", 0);
++        const char * dir = getenv("GGML_SYCL_H8_DIR");
++        const char * var = getenv("GGML_SYCL_H8_VARIANT");
++        if (!dir) {
++            GGML_LOG_WARN("H8: GGML_SYCL_H8=1 but GGML_SYCL_H8_DIR (the directory with gemm_xw8_*.spv and dims.spv) is not set: H8 off\n");
++        } else if (!h8::init(g_h8.gemm, *stream, dir, *h8::find_variant(var))) {
++            GGML_LOG_WARN("H8: init failed (%s): H8 off\n", g_h8.gemm.info.c_str());
++        } else {
++            g_h8.ok = true;
++            GGML_LOG_INFO("H8: int8 DPAS prompt GEMM on, variant %s, min tokens %d (%s)\n", g_h8.gemm.v.name, g_h8.min_tokens, g_h8.gemm.info.c_str());
++        }
++    }
++    if (!g_h8.ok || ncols < g_h8.min_tokens) {
++        return false;
++    }
++    const int64_t N = row_high - row_low, K = src0->ne[0];
++    if (row_low != 0 || N != src0->ne[1] || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src0) || dst->op_params[0] != GGML_PREC_DEFAULT ||
++        !(src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) || !h8::eligible(g_h8.gemm.v, N, K)) {
++        g_h8.fallbacks++;
++        return false;
++    }
++    const h8::Variant & v = g_h8.gemm.v;
++    const int64_t       Mp = h8::pad_m(v, ncols);
++    ggml_sycl_pool_alloc<uint8_t> b_wq(ctx.pool(), h8::wq_bytes(N, K));
++    ggml_sycl_pool_alloc<float>   b_wh(ctx.pool(), (size_t) N);
++    ggml_sycl_pool_alloc<float>   b_ct(ctx.pool());
++    h8::Scratch s;
++    s.wq  = (uint32_t *) b_wq.get();
++    s.wh  = b_wh.get();
++    static const bool allow_reuse = ggml_sycl_get_env("GGML_SYCL_H8_REUSE", 1) != 0;
++    ggml_sycl_h8_acts & ac = g_h8_acts;
++    const size_t need_aq = h8::aq_bytes(v, ncols, K);
++    if (need_aq > ac.aq_cap || (size_t) Mp > ac.asc_cap) {
++        stream->wait();
++        if (ac.aq) { sycl::free(ac.aq, *stream); }
++        if (ac.asc) { sycl::free(ac.asc, *stream); }
++        ac.aq_cap  = std::max(need_aq, ac.aq_cap);
++        ac.asc_cap = std::max((size_t) Mp, ac.asc_cap);
++        ac.aq      = (uint32_t *) sycl::malloc_device(ac.aq_cap, *stream);
++        ac.asc     = sycl::malloc_device<float>(ac.asc_cap, *stream);
++        ac.t       = nullptr;
++        if (!ac.aq || !ac.asc) {
++            ac.aq_cap = ac.asc_cap = 0;
++            g_h8.fallbacks++;
++            return false;
++        }
++    }
++    const bool acts_ready = allow_reuse && ac.t == src1 && ac.x == src1_ddf_i && ac.M == ncols && ac.K == K;
++    ac.t = src1;
++    ac.x = src1_ddf_i;
++    ac.M = ncols;
++    ac.K = K;
++    s.aq  = ac.aq;
++    s.asc = ac.asc;
++    if (Mp != ncols) {
++        b_ct.alloc((size_t) Mp * N);
++        s.ctmp = b_ct.get();
++    }
++    // weights: one fused kernel straight from the quantized rows where the type, the layout and K allow it,
++    // else the default fp16 dequantization followed by the two-pass packer
++    static const bool allow_fused = ggml_sycl_get_env("GGML_SYCL_H8_FUSED", 1) != 0;
++    auto h8t0 = std::chrono::steady_clock::now();
++    if (g_h8.debug) { stream->wait(); h8t0 = std::chrono::steady_clock::now(); }
++    const auto * extra0 = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++    const bool   reord  = extra0 && extra0->optimized_feature.reorder;
++    bool fused = allow_fused && !reord && src0->type != GGML_TYPE_F16 && N % 16 == 0 &&
++                 ggml_sycl_h8_pack_fused(*stream, src0->type, src0_dd_i, N, K, s.wh, s.wq, v.wgl, v.wgx * v.nc);
++    ggml_sycl_pool_alloc<sycl::half> w16(ctx.pool());
++    const sycl::half * W = (const sycl::half *) src0_dd_i;
++    if (!fused && src0->type != GGML_TYPE_F16) {
++        const to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(src0->type, dst);
++        if (!to_fp16) {
++            g_h8_acts.t = nullptr;
++            g_h8.fallbacks++;
++            return false;
++        }
++        w16.alloc((size_t) N * K);
++        to_fp16(src0_dd_i, w16.get(), (size_t) N * K, stream);
++        W = w16.get();
++    }
++    auto h8t1 = std::chrono::steady_clock::now();
++    if (g_h8.debug) { stream->wait(); h8t1 = std::chrono::steady_clock::now(); }
++    static const bool act_regs = ggml_sycl_get_env("GGML_SYCL_H8_ACT_REG", 1) != 0;
++    h8::mul_mat(g_h8.gemm, *stream, W, src1_ddf_i, dst_dd_i, ncols, N, K, ldc, s, fused, nullptr, acts_ready, act_regs ? h8::acts_reg : nullptr);
++    g_h8.calls++;
++    g_h8.fused_calls += fused;
++    if (g_h8.debug) {
++        stream->wait();
++        const auto h8t2 = std::chrono::steady_clock::now();
++        static double ms_w = 0, ms_g = 0, flops = 0;
++        ms_w += std::chrono::duration<double, std::milli>(h8t1 - h8t0).count();
++        ms_g += std::chrono::duration<double, std::milli>(h8t2 - h8t1).count();
++        flops += 2.0 * ncols * N * K;
++        if (g_h8.calls % 64 == 0) {
++            fprintf(stderr, "H8TIME calls=%ld fused=%ld fallbacks=%ld weights-prep %.0f ms, act+gemm %.0f ms (%.1f TOPS over act+gemm)\n", g_h8.calls,
++                    g_h8.fused_calls, g_h8.fallbacks, ms_w, ms_g, flops / (ms_g * 1e9));
++        }
++    }
++    if (g_h8.debug && (g_h8.calls <= 8 || g_h8.calls % 200 == 0)) {
++        GGML_LOG_INFO("H8: call %ld %s %s N=%ld K=%ld M=%ld (padded %ld), fallbacks so far %ld\n", g_h8.calls, ggml_type_name(src0->type), src0->name,
++                      (long) N, (long) K, (long) ncols, (long) Mp, g_h8.fallbacks);
++    }
++    return true;
++}
++
+ inline void ggml_sycl_op_mul_mat_sycl(
+     ggml_backend_sycl_context & ctx,
+     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
+@@ -3233,6 +3416,12 @@ inline void ggml_sycl_op_mul_mat_sycl(
+     // ldc == nrows of the matrix that cuBLAS writes into
+     int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
+ 
++    if (ggml_sycl_h8_try(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, dst_dd_i, row_low, row_high, src1_ncols, ldc, stream)) {
++        GGML_UNUSED(src1_ddq_i);
++        GGML_UNUSED(src1_padded_row_size);
++        return;
++    }
++
+ #ifdef GGML_SYCL_F16
+     bool use_fp16 = true;  // TODO(Yu) SYCL capability check
+ #else
+@@ -5572,6 +5761,20 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+     }
+ #endif
+ 
++    // H8: big prompt batches of a plain 2-D weight must reach ggml_sycl_op_mul_mat_sycl (where the H8 hook is), not MMQ / MMVQ / DMMV
++    {
++        static const bool h8_want = ggml_sycl_get_env("GGML_SYCL_H8", 0) != 0;
++        static const int  h8_min  = ggml_sycl_get_env("GGML_SYCL_H8_MIN_TOKENS", 512);
++        if (h8_want && !split && dst->op == GGML_OP_MUL_MAT && src1->ne[1] >= h8_min && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++            (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
++            // only shapes H8 takes (h8::eligible): the others (ssm_alpha / beta, N = 48) keep their usual path
++            src0->ne[0] % h8::HB == 0 && src0->ne[1] % 128 == 0) {
++            use_dequantize_mul_mat_vec = false;
++            use_mul_mat_vec_q          = false;
++            use_mul_mat_q              = false;
++        }
++    }
++
+     if (!split && src0->type == GGML_TYPE_F16 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && src1->ne[1] == 1) {
+         // TODO: Refactor and cleanup of mul mat dispatching.
+         if (src0->ne[3] == 1 && src1->ne[3] == 1) {
+diff --git a/ggml/src/ggml-sycl/h8/LICENSE-inferzero-Apache-2.0.txt b/ggml/src/ggml-sycl/h8/LICENSE-inferzero-Apache-2.0.txt
+new file mode 100644
+index 00000000..0310b761
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/LICENSE-inferzero-Apache-2.0.txt
+@@ -0,0 +1,191 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   Copyright 2026 rizagp
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/ggml/src/ggml-sycl/h8/NOTICE-inferzero.txt b/ggml/src/ggml-sycl/h8/NOTICE-inferzero.txt
+new file mode 100644
+index 00000000..16b11c6f
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/NOTICE-inferzero.txt
+@@ -0,0 +1,18 @@
++inferzero
++Copyright the inferzero authors. Licensed under the Apache License, Version 2.0 (see LICENSE).
++
++This product includes software from other projects:
++
++- third_party/nlohmann/json.hpp: JSON for Modern C++, by Niels Lohmann, MIT license (third_party/nlohmann/LICENSE.MIT).
++- third_party/minja/minja.hpp: minja, a Jinja template engine for C++, MIT license (third_party/minja/LICENSE).
++- src/iq_tables.h (the IQ quantization formats' codebook grids) and src/unicode_tables.h: extracted from ggml, MIT
++  license, Copyright (c) 2023-2026 The ggml authors.
++
++Ideas from other projects (no code or text taken):
++
++- zero/kernels/gemm_xw8.cl's 32 x 48 tile through local memory (XW_NC 3, 2026-11-22) follows the strategy of the
++  int8 GEMM in oneDNN (Intel, Apache License 2.0) on Alchemist GPUs, as its verbose output describes it.
++- zero/engine_dspark.h (Inkling 2's DSpark drafter, 2026-11-24) follows the drafter's graph as ollama's
++  mlxrunner/model/inkling2/draft.go and model.go compute it (ollama, MIT license, Copyright (c) Ollama): the taps of
++  the target's layer visits, the fused context keys, the 8-row block and the Markov head. vLLM's and SGLang's DSpark
++  drafters (Apache License 2.0) were read as cross-checks.
+diff --git a/ggml/src/ggml-sycl/h8/README-H8.md b/ggml/src/ggml-sycl/h8/README-H8.md
+new file mode 100644
+index 00000000..7a329a93
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/README-H8.md
+@@ -0,0 +1,49 @@
++# H8: int8 DPAS prompt GEMM for the Arc A770 (experimental, XE5)
++
++For prompt batches of >= 512 tokens, weights and activations are rotated along K with an orthonormal Walsh-Hadamard
++transform (blocks of 1024), rounded to int8 (one scale per weight column, one per token) and multiplied by an int8 DPAS
++GEMM. Off unless `GGML_SYCL_H8=1`. Decode is not changed.
++
++## Credit
++The method and the GEMM kernel are from [inferzero](https://github.com/rizagp/inferzero) (Apache-2.0).
++`gemm_xw8.cl` is an unmodified copy of inferzero's file. The packed operand layouts are the ones that kernel reads, and
++the register packers (`h8_reg.hpp`, `h8_act_reg.hpp`) follow the structure of inferzero's rotation kernels. See
++`LICENSE-inferzero-Apache-2.0.txt` and `NOTICE-inferzero.txt`.
++
++## Build
++1. Build llama.cpp's SYCL backend as usual.
++2. `build_spv.bat <dir>` compiles the OpenCL kernels to SPIR-V with ocloc.
++3. Run with `GGML_SYCL_H8=1`, `GGML_SYCL_H8_DIR=<dir>`, `GGML_SYCL_H8_VARIANT=best` (or `ref`).
++
++The `.bat` files for the tests contain the author's local paths; edit them before use.
++
++## Measured (A770 16 GB, Windows 11, Qwen3.8-27B Heretic UD-IQ3_XXS, MTP, 4.8k-token prompt, short tests)
++| Setup | Prefill t/s |
++|---|---|
++| H8 off, ub512, 16k ctx | 556 |
++| H8 off, ub2048, 16k ctx | 793 |
++| H8 on, ub2048, 16k ctx | ~945 |
++| H8 on, ub1024, 48k ctx | 837 |
++
++At equal ubatch H8 adds about 19 % in this test; a good part of the gain over ub512 comes from the bigger ubatch.
++
++## Where it does not work
++* A 11.4 GiB model (IQ3_S) at 48k context spills VRAM with H8 even at ub512: 125-195 t/s against 575 with H8 off.
++* 80k context with the 10.2 GiB model: 150-420 t/s (VRAM at its limit).
++* ub4096 spills.
++
++## Limitations
++* Experimental: tested on one card and one model family, no long-run stability testing.
++* Quality: only a few short prompts compared; one of three diverged at one point from the H8-off output.
++* The per-weight column maxima are cached by weight pointer and never freed.
++* Packed activations are reused when the next H8 GEMM reads the same input tensor (FFN gate / up), a simple heuristic.
++* Single device only.
++
++## Switches
++`GGML_SYCL_H8`, `GGML_SYCL_H8_DIR`, `GGML_SYCL_H8_VARIANT`, `GGML_SYCL_H8_MIN_TOKENS` (512), `GGML_SYCL_H8_DEBUG`
++(timings, adds queue waits), `GGML_SYCL_H8_FUSED`, `GGML_SYCL_H8_REUSE`, `GGML_SYCL_H8_ACT_REG` (all default 1).
++Eligible: dense F16 or quantized weight, F32 activations, N a multiple of 128, K a multiple of 1024.
++
++## Tests
++`h8test.cpp` (GEMM against an fp64 reference, on the GPU), `h8packcheck.cpp` and `h8fusedcheck.cpp` (packers against
++host models, on the CPU OpenCL device).
+diff --git a/ggml/src/ggml-sycl/h8/dims.cl b/ggml/src/ggml-sycl/h8/dims.cl
+new file mode 100644
+index 00000000..ae423b0c
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/dims.cl
+@@ -0,0 +1,9 @@
++// which SYCL nd_range dimension is OpenCL's get_global_id(0)? (h8.hpp detect_dims)
++__kernel void dims(__global int* out, int G0) {
++  const int x = get_global_id(0), y = get_global_id(1);
++  __global int* p = out + (y * G0 + x) * 4;
++  p[0] = x;
++  p[1] = y;
++  p[2] = get_local_id(0);
++  p[3] = get_local_id(1);
++}
+diff --git a/ggml/src/ggml-sycl/h8/gemm_xw8.cl b/ggml/src/ggml-sycl/h8/gemm_xw8.cl
+new file mode 100644
+index 00000000..4e5aa96c
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/gemm_xw8.cl
+@@ -0,0 +1,804 @@
++// The H8R prompt GEMM on 8-lane XMX (Arrow Lake H's Arc 140T, Alchemist-kind DPAS) with a wider tile and coalesced
++// loads (QUEUE 33.4b; zero/xe2/engine_xw.h, ARC_GEMM_XW=1 on a GPU with 8-lane sub-groups): C[M][ldc] (+)= A * W^T at
++// column offset c_off, for gemm.cl's H8R layout (QTYPE 111: int8 weights with one scale per column, int8
++// activations with one scale per token, a split's dot product one integer sum).
++//
++// gemm_x8.cl (the 140T's XMX GEMM) reads gemm.cl's 16-lane weight layout with 8 lanes one word a lane at a time: 16
++// reads of 32 bytes per column half and 64 values, and each activation row in two 32-byte reads; ocloc arl-h counts
++// ~110 instructions and ~13 sends per DPAS (docs/xe2-tuning.md section 12). Here:
++//   - a 16-column group's 64 values of a chunk in 4 block reads of 8 words: lane l gets word w of column l (half 0)
++//     in component 2k and of column 8 + l (half 1) in 2k + 1, as the layout interleaves them every 16 words;
++//   - an activation row's 64 bytes of a chunk in one 2-word block read (values 0..31, 32..63);
++//   - a sub-group holds XW_TM tokens x XW_NC column groups (2 * XW_NC DPAS column blocks of 8): each activation word
++//     serves 16 * XW_NC columns, each weight word XW_TM tokens.
++// The same values reach the same DPAS operands as in gemm_x8 (A: component r = row r's word, lane l = values 4l..4l+3
++// of the 32; B: lane n = column n, component w = its values 4w..4w+3), the integer sums are exact, and the epilogue is
++// gemm_x8's (token scale * column scale) * (float)sum with the same accumulate modes: bit for bit gemm.cl's DP4a
++// results (checked at start, engine_xw.h xw_check). -DXW_EMU: DPAS as the DP4a dot products the extension's text
++// gives (tests on a GPU without XMX).
++// Grid: (8 * (N / (16 * XW_NC)) * rows, WGY), local (8 * WGX, WGY), rows = M / (XW_TM * WGY); the row-group sweep of
++// gemm.cl.
++// -DXW_WGX=2 / 4 (2026-11-17, ARC_GEMM_XW_WGX, as gemm_xw.cl): WGX column sub-groups side by side in a work-group (the
++// host keeps N / (16 * XW_NC) a multiple of WGX), so they read the same activation chunk while it is in L1; each
++// computes what it did before, in the same order: the same results bit for bit. With XW_PF & 2 and XW_PACKA each
++// column sub-group prefetches only its share of the token groups (t % WGX == sx).
++// -DXW_LOCK (ARC_GEMM_XW_LOCK=1): the work-group in step, a split barrier around each 64-value chunk (arrive before
++// its loads, wait after its DPAS), so the sub-groups that share a chunk's lines read them while they are in L1.
++// Changes no value.
++//
++// Layouts in the DPAS operands' order (bench\xw_peak.cpp, 2026-11-12; not used by the engine yet). Off, the kernel is
++// the one above, unchanged; on, the same words reach the same DPAS operands (the same sums, bit for bit):
++//   -DXW_PACKA: aq in [M / 8 token groups][K / 64 chunks][2 halves][8 rows][8 words] (word w of half h = values
++//     32h + 4w .. 32h + 4w + 3 of the row): a token group's chunk in 2 block reads of 8 words instead of 8 of 2; the
++//     loop takes a column group's weights first, then streams the token groups (fewer registers held: 32 x 32 fits).
++//   -DXW_PACKW: wq in [N / 16 groups][K / 64 chunks][lo0, lo1, hi0, hi1][8 words][8 lanes] (lo0: columns 0..7, words
++//     0..7; lo1: columns 8..15; hi: words 8..15): the 4 block reads land in the DPAS B operands as they are, no
++//     register shuffles.
++
++#ifdef XW_LOCK
++#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
++#ifdef XW_EMU
++#define XW_ARRIVE()
++#define XW_WAIT() barrier(CLK_LOCAL_MEM_FENCE)
++#else
++#define XW_ARRIVE() intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE)
++#define XW_WAIT() intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE)
++#endif
++#else
++#define XW_ARRIVE()
++#define XW_WAIT()
++#endif
++
++#define SG 8
++#define LS 16  // lanes of the weight layout (gemm.cl's)
++#ifndef XW_TM
++#define XW_TM 16
++#endif
++#ifndef XW_NC
++#define XW_NC 1
++#endif
++// (2026-11-13, for a sweep beyond 32 x 32: XW_TM 64 and XW_NC 4. ocloc for arl-h at 256 registers: 16 x 64 no spill;
++//  64 x 16 spills plain, none with XW_PACKA + XW_PACKW; 32 x 64 and 64 x 32 spill. With these checks relaxed in a copy,
++//  48 x 16 built without a spill and 32 x 48 spilled; neither is allowed here)
++#if XW_TM != 16 && XW_TM != 32 && XW_TM != 64
++#error "XW_TM must be 16, 32 or 64"
++#endif
++// (3, the A770's 32 x 48 tile after oneDNN's kernel, 2026-11-22 .. 23: removed. Slower in every form on skipzx-lab's
++//  A770 (#45): the spill-free form (B streamed, the split DPAS, the per-block epilogue) 68.2 T, the EPI2 forms 99-102 T
++//  with 928-1,440 B spilled, against 147.4 T for 32 x 32 4 x 8 wgl split on the same shapes)
++#if XW_NC != 1 && XW_NC != 2 && XW_NC != 4
++#error "XW_NC must be 1, 2 or 4"
++#endif
++#ifndef XW_WGX
++#define XW_WGX 1
++#endif
++// (8: only with -DXW_SLM, its work-groups of up to 32 sub-groups; 2026-11-21, ocloc dg2-g10: 32 x 32 8 x 4 no spill)
++#if XW_WGX != 1 && XW_WGX != 2 && XW_WGX != 4 && !(XW_WGX == 8 && defined(XW_SLM))
++#error "XW_WGX must be 1, 2 or 4 (8 with XW_SLM)"
++#endif
++// -DXW_GU (ARC_GEMM_XW_GU on 8 lanes, 2026-11-22; the A770 plan for 1,700 tok/s): the FFN's gate and up GEMMs in one
++// launch, as gemm_xw.cl's XW_GU: a sub-group's first XW_NC / 2 column groups are the gate's (wq, wh), the others the
++// up's (wqu, whu) of the same output columns, and the epilogue writes silu(gate) * up, so the gate's f32 values (285 MB
++// a layer of the 27B at 4K) are neither stored nor read back. Only with XW_SLM, XW_PTR and XW_EPI2 (the Alchemist big
++// tile): its local-memory copy takes each column group from the gate's or the up's rows; the DPAS are the plain
++// tile's; the epilogue computes the gate value as the gate GEMM stores it and then the up GEMM's fused SwiGLU: bit for
++// bit the two launches (checked at start, engine_xw.h xw_gu_check8)
++#ifdef XW_GU
++#if !defined(XW_SLM) || !defined(XW_PTR) || !defined(XW_EPI2) || (XW_NC != 2 && XW_NC != 4)
++#error "XW_GU on 8 lanes: with XW_SLM, XW_PTR and XW_EPI2, XW_NC 2 or 4"
++#endif
++#define XW_NCO (XW_NC / 2)  // (output column groups a sub-group)
++#else
++#define XW_NCO XW_NC
++#endif
++#define XW_TG (XW_TM / 8)   // DPAS row groups of 8 tokens
++#define XW_NH (2 * XW_NC)   // DPAS column blocks of 8
++#define BCAST(x, i) intel_sub_group_shuffle((x), (i))
++// -DXW_PF=1 / 2 / 3 (2026-11-16, opt-in, ARC_GEMM_XW_PF): the chunk XW_PFD ahead prefetched with the portable
++// prefetch() built-in while this one's DPAS run: its weights (1; a column group's chunk is 1 KB in one place, 128
++// bytes a lane) and, with XW_PACKA, its activations (2; a token group's chunk is 512 bytes). The 140T's xw_peak
++// --probe (issue #5, 2026-11-16) reached 85 % of the XMX peak at 32 x 32 with its data in L1 and loads at ~128 B/clk
++// per Xe-core, against ~33 % in the engine: the operands are not in L1 when the loop wants them. A prefetch reads no
++// value into the sums: bit for bit the same results
++#ifndef XW_PF
++#define XW_PF 0
++#endif
++#ifndef XW_PFD
++#define XW_PFD 1
++#endif
++
++#ifdef XS_DPASW  // (the split DPAS, the big tile's plain loop: see there)
++#if !defined(XW_SLM) || XW_WGX % 2
++#error "XS_DPASW: the big tile (XW_SLM), an even XW_WGX"
++#endif
++#ifndef XW_EMU
++#pragma OPENCL EXTENSION cl_intel_subgroup_split_matrix_multiply_accumulate : enable
++#endif
++#endif
++#ifdef XW_EMU
++inline int xw8_row(uint a, int8 b, int acc) {
++  acc += dot_4x8packed_ss_int(BCAST(a, 0), (uint)b.s0);
++  acc += dot_4x8packed_ss_int(BCAST(a, 1), (uint)b.s1);
++  acc += dot_4x8packed_ss_int(BCAST(a, 2), (uint)b.s2);
++  acc += dot_4x8packed_ss_int(BCAST(a, 3), (uint)b.s3);
++  acc += dot_4x8packed_ss_int(BCAST(a, 4), (uint)b.s4);
++  acc += dot_4x8packed_ss_int(BCAST(a, 5), (uint)b.s5);
++  acc += dot_4x8packed_ss_int(BCAST(a, 6), (uint)b.s6);
++  acc += dot_4x8packed_ss_int(BCAST(a, 7), (uint)b.s7);
++  return acc;
++}
++inline int8 xw8_mad(int8 a, int8 b, int8 c) {
++  return (int8)(xw8_row((uint)a.s0, b, c.s0), xw8_row((uint)a.s1, b, c.s1), xw8_row((uint)a.s2, b, c.s2),
++                xw8_row((uint)a.s3, b, c.s3), xw8_row((uint)a.s4, b, c.s4), xw8_row((uint)a.s5, b, c.s5),
++                xw8_row((uint)a.s6, b, c.s6), xw8_row((uint)a.s7, b, c.s7));
++}
++#else
++#define xw8_mad(a, b, c) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (c))
++#endif
++
++__attribute__((intel_reqd_sub_group_size(SG)))
++__kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* restrict wh,
++                       __global const char* restrict aq, __global const float* restrict asc,
++                       __global float* restrict C, int M, int N, int K, int ldc, int c_off, int accumulate,
++                       int rgroup, int s_begin, int s_end
++#ifdef XW_GU
++                       , __global const uint* restrict wqu, __global const uint* restrict whu
++#endif
++                       ) {
++  // (XW_WGX column sub-groups a work-group, sx this one's: local size 8 * XW_WGX)
++#if XW_WGX > 1
++  const int sx = (int)get_local_id(0) / SG;
++#else
++  const int sx = 0;
++#endif
++  const int NB = N / (LS * XW_NCO * XW_WGX), rows = M / (XW_TM * (int)get_local_size(1));
++  const int w = get_group_id(0), grp = w / (rgroup * NB), rem = w % (rgroup * NB);
++  const int rin = min(rgroup, rows - grp * rgroup);
++  const int cb = rem / rin, row = grp * rgroup + rem % rin;
++  const int m0 = (row * (int)get_local_size(1) + (int)get_local_id(1)) * XW_TM;
++  // (XW_GU: g0 is the first output column group, of the gate's and the up's rows alike)
++  const int nsb = K / 256, g0 = (cb * XW_WGX + sx) * XW_NCO;
++  __global const char* ap = aq + (size_t)m0 * K;
++
++  int8 xacc[XW_TG][XW_NH];
++#pragma unroll
++  for (int t = 0; t < XW_TG; ++t)
++#pragma unroll
++    for (int h = 0; h < XW_NH; ++h) xacc[t][h] = (int8)(0);
++
++#if defined(XW_SLM)
++  // ---- -DXW_SLM (2026-11-21, opt-in; the A770 plan: its H8 GEMMs at ~28 % of the measured XMX peak, where the 140T's
++  //      loop reached 85 % with its operands already in L1, xw_peak --probe, issue #5: the operands arrive late). The
++  //      work-group's packed chunk (its XW_WGY x XW_TG token groups' A, its XW_WGX x XW_NC column groups' B) is copied
++  //      to local memory by all its sub-groups together, one 64-word block read each unit, and double-buffered: the next
++  //      chunk's global reads are issued before this chunk's DPAS and stored after them, one barrier a chunk. Each
++  //      sub-group's DPAS then read their operands from local memory. Every byte of A and B is read from L2 once per
++  //      work-group, not once per sub-group. The local copy is the global layout word for word, so the same words reach
++  //      the same DPAS in the same order: bit for bit the plain loop's (integer sums, the one epilogue).
++  //      The host gives an explicit local size (8 * XW_WGX, XW_WGY): get_local_size(1) must be XW_WGY.
++#if !defined(XW_PACKA) || !defined(XW_PACKW) || !defined(XW_WGY)
++#error "XW_SLM needs XW_PACKA, XW_PACKW and XW_WGY"
++#endif
++#define XS_AW (XW_WGY * XW_TG * 128)  // words of A a chunk (token group t's: 2 halves x 64 words)
++#define XS_BW (XW_WGX * XW_NC * 256)  // words of B a chunk (column group c's: lo0, lo1, hi0, hi1 x 64 words)
++#define XS_UA (XS_AW / 64)
++#ifdef XS_BG
++// -DXS_BG (2026-11-22, the engine's ARC_GEMM_XW_BG=1, off: measured slower on the A770; the A770's GEMM question): only A staged in local memory, each sub-group
++// reading its B straight from global memory (L1: the work-group's token sub-groups read the same B), so the local-
++// memory reads a DPAS halve (64 B instead of 128) and the rest goes through the load path. ocloc dg2-g10: the K loop
++// 184 -> 169 instructions for its 33 DPAS, 37 -> 19 local-memory messages, no spill. The same words: bit for bit.
++// With the work-group order of B (XS_WGLB); with XW_GU the gate's and the up's rows each from their own matrix.
++// The engine: ARC_GEMM_XW_BG=1 (engine_xw.h)
++#if !defined(XS_WGLB) && !defined(XS_WGL)
++#error "XS_BG: with XS_WGLB"
++#endif
++#define XS_U (XS_AW / 64)
++#define XS_SB 0  // (B's words in local memory a chunk)
++#else
++#define XS_U ((XS_AW + XS_BW) / 64)   // 64-word units a chunk
++#define XS_SB XS_BW
++#endif
++#define XS_NS (XW_WGX * XW_WGY)       // sub-groups a work-group
++// -DXS_CPS=2 / 4 (2026-11-21, ARC_GEMM_XW_SLM_CPS): that many 64-value chunks a stage, one barrier a stage instead of
++// a chunk; the chunks' DPAS run in their order, so the sums are the same. A piece's chunks are whole superblocks (4
++// chunks each), so CPS 1, 2 or 4 always divides them: no partial stage. Local memory 2 x CPS x a chunk (DG2: 64 KB)
++#ifndef XS_CPS
++#define XS_CPS 1
++#endif
++#if XS_CPS != 1 && XS_CPS != 2 && XS_CPS != 4
++#error "XS_CPS must be 1, 2 or 4"
++#endif
++#define XS_UPS ((XS_U * XS_CPS + XS_NS - 1) / XS_NS)  // (a stage's units a sub-group: v = sid + i * XS_NS)
++  __local uint xs[2][XS_CPS][XS_AW + XS_SB];
++  const int nch = K / 64, lane = (int)get_sub_group_local_id();
++  const int sy = (int)get_local_id(1), sid = sy * XW_WGX + sx;
++  // (the work-group's first token group and column group: this sub-group's are tg0 + sy * XW_TG and cg0 + sx * XW_NC)
++  // -DXS_WGL (2026-11-22, the A770 plan's step 4, after oneDNN's blocked layouts): A and B in the work-group's order,
++  // [work-group row][chunk][its XS_UA units of 64 words] and [work-group column][chunk][its XS_BW / 64 units], so a
++  // work-group's chunk is one contiguous run of each (4 KB of A and 8 KB of B at 32 x 32 4 x 4) instead of 16 / 32
++  // pieces of 256 bytes spread over the matrix. The same words reach the same places: bit for bit. -DXS_WGLA / -DXS_WGLB
++  // one of them (the engine, ARC_GEMM_XW_WGL: h8r_act / rmsnorm_h8r -DXW_WGLA and h8r_decode -DXW_WGLB write them; a
++  // weight made in two passes keeps the packed order). With XW_GU the gate's and the up's rows are each in the order
++  // of the plain big tile's groups (XW_WGX x XW_NC of them a block), so a work-group's XW_WGX output groups are half a
++  // block of each
++#ifdef XS_WGL
++#define XS_WGLA
++#define XS_WGLB
++#endif
++#if (defined(XS_WGLA) || defined(XS_WGLB)) && !defined(XW_PTR)
++#error "XS_WGL: with XW_PTR"
++#endif
++#ifdef XS_WGLA
++  __global const uint* apw = (__global const uint*)aq + (size_t)row * nch * XS_AW;
++#define XS_ASTEP ((uint)XS_AW)
++#else
++  __global const uint* apw = (__global const uint*)aq + (size_t)(row * XW_WGY * XW_TG) * nch * 128;
++#define XS_ASTEP 128u
++#endif
++#if defined(XS_WGLB) && defined(XW_GU)
++  // (output group og of the matrix: block og / XS_GB, place og % XS_GB; this work-group's are cb * XW_WGX * XW_NCO on,
++  //  half a block: its first at block cb / 2, place (cb % 2) * XW_WGX * XW_NCO)
++#define XS_GB (XW_WGX * XW_NC)
++  __global const uint* wpw = wq + (size_t)(cb / 2) * nch * XS_BW + (size_t)(cb % 2) * (XW_WGX * XW_NCO) * 256;
++  __global const uint* wpu = wqu + (size_t)(cb / 2) * nch * XS_BW + (size_t)(cb % 2) * (XW_WGX * XW_NCO) * 256;
++#define XS_BSTEP ((uint)XS_BW)
++#elif defined(XS_WGLB)
++  __global const uint* wpw = wq + (size_t)cb * nch * XS_BW;
++#define XS_BSTEP ((uint)XS_BW)
++#else
++  __global const uint* wpw = wq + (size_t)(cb * XW_WGX * XW_NCO) * nsb * 4 * 256;
++#ifdef XW_GU
++  __global const uint* wpu = wqu + (size_t)(cb * XW_WGX * XW_NCO) * nsb * 4 * 256;  // (the up's rows, as wpw the gate's)
++#endif
++#define XS_BSTEP 256u
++#endif
++  const int ch0 = s_begin * 4, ch1 = s_end * 4;
++  int8 st[XS_UPS];
++  // unit u of chunk ch: A (u < XS_UA) of the work-group's token group u / 2, half u % 2; B of its column group
++  // (u - XS_UA) / 4, part (u - XS_UA) % 4; in local memory at u * 64 either way
++#define XS_SRC(u, ch)                                                                         \
++  ((u) < XS_UA ? apw + ((size_t)((u) >> 1) * nch + (ch)) * 128 + ((u) & 1) * 64             \
++               : wpw + ((size_t)(((u) - XS_UA) >> 2) * nsb * 4 + (ch)) * 256 + (((u) - XS_UA) & 3) * 64)
++#define XS_LOAD(ch)                                                                          \
++  _Pragma("unroll") for (int i = 0; i < XS_UPS; ++i) {                                        \
++    const int v = sid + i * XS_NS;  /* (unit v of the stage: chunk v / XS_U, its unit v % XS_U) */ \
++    if (v < XS_U * XS_CPS) st[i] = as_int8(intel_sub_group_block_read8(XS_SRC(v % XS_U, (ch) + v / XS_U))); \
++  }
++#define XS_STORE(b)                                                                          \
++  _Pragma("unroll") for (int i = 0; i < XS_UPS; ++i) {                                        \
++    const int v = sid + i * XS_NS;                                                            \
++    if (v < XS_U * XS_CPS) {                                                                  \
++      XS_WR(xs[b][v / XS_U] + (v % XS_U) * 64, st[i]);                                        \
++    }                                                                                         \
++  }
++#ifdef XS_SCALAR  // (the local reads and writes a word a lane: for a driver without cl_intel_subgroup_local_block_io)
++#define XS_RD(p) as_int8((uint8)((p)[lane], (p)[8 + lane], (p)[16 + lane], (p)[24 + lane], (p)[32 + lane], \
++                                 (p)[40 + lane], (p)[48 + lane], (p)[56 + lane]))
++#define XS_WR(p, x)                                                                                         \
++  {                                                                                                         \
++    __local uint* d_ = (p) + lane;                                                                          \
++    const uint8 v_ = as_uint8(x);                                                                           \
++    d_[0] = v_.s0, d_[8] = v_.s1, d_[16] = v_.s2, d_[24] = v_.s3, d_[32] = v_.s4, d_[40] = v_.s5;           \
++    d_[48] = v_.s6, d_[56] = v_.s7;                                                                         \
++  }
++#else  // (one block message each: component w of lane l = word 8 w + l, as the global block reads)
++#define XS_RD(p) as_int8(intel_sub_group_block_read8((__local const uint*)(p)))
++#define XS_WR(p, x) intel_sub_group_block_write8((__local uint*)(p), as_uint8(x))
++#endif
++#ifdef XW_PTR
++  // -DXW_PTR (ARC_GEMM_XW_PTR, 2026-11-21, opt-in; the kernel-loop audit, docs/xe2-tuning.md 16): the copy's
++  // addresses set once. ocloc dg2-g10 counted the big tile's loop at 410 instructions for 33 DPAS, most of them
++  // XS_SRC's 64-bit address rebuilt from the chunk index for every unit, and the units' `v < XS_U * XS_CPS` tests in
++  // branches. Here each of this sub-group's units gets its source at the first stage, its step a stage (A's chunks 128
++  // words apart, B's 256) and its place in local memory before the loop; a stage adds the step. Where the units divide
++  // evenly over the sub-groups (the default 32 x 32 with 4 x 4 sub-groups: 64 units, 16 sub-groups) every unit is
++  // real and the test goes. The same words from the same addresses to the same places: bit for bit XW_SLM's results
++  // (the offsets in words from apw / wpw, 32 bits: a work-group's A and B are well under 2^32 words. Whether unit i is
++  //  A or B is fixed at build time where the sub-groups divide both A's units and all units (XS_FIX: the defaults),
++  //  so its base is a constant there and one flag a unit otherwise)
++#define XS_ALL ((XS_U * XS_CPS) % XS_NS == 0)
++#define XS_FIX (XS_ALL && XS_U % XS_NS == 0 && XS_UA % XS_NS == 0)
++#define XS_IS_A(i) (XS_FIX ? ((i) * XS_NS) % XS_U < XS_UA : xs_a[i])
++  uint xs_off[XS_UPS];
++  int xs_dst[XS_UPS];
++  bool xs_a[XS_UPS];
++#ifdef XW_GU
++  bool xs_up[XS_UPS];  // (a B unit of the up's rows)
++#define XS_BBASE(i) (xs_up[i] ? wpu : wpw)
++#else
++#define XS_BBASE(i) wpw
++#endif
++#pragma unroll
++  for (int i = 0; i < XS_UPS; ++i) {
++    const int v = sid + i * XS_NS, u = v % XS_U, j = v / XS_U, c = ch0 + j;
++    xs_a[i] = u < XS_UA;  // (a unit past the stage's end, v >= XS_U * XS_CPS, is never read)
++#ifdef XW_GU
++    // (B unit of the work-group's column group cg = sub-group cg / XW_NC's group cg % XW_NC: the gate's rows of output
++    //  group cs * XW_NCO + cc for the first XW_NCO groups, the up's of cs * XW_NCO + cc - XW_NCO for the others)
++    const int cg = (u - XS_UA) >> 2, cs = cg / XW_NC, cc = cg % XW_NC;
++    xs_up[i] = !xs_a[i] && cc >= XW_NCO;
++    const int og = cs * XW_NCO + (cc >= XW_NCO ? cc - XW_NCO : cc);
++#ifdef XS_WGLB
++    const uint ob = (uint)(c * XS_BW + og * 256 + ((u - XS_UA) & 3) * 64);
++#else
++    const uint ob = (uint)((og * nsb * 4 + c) * 256 + ((u - XS_UA) & 3) * 64);
++#endif
++#elif defined(XS_WGLB)
++    const uint ob = (uint)(c * XS_BW + (u - XS_UA) * 64);
++#else
++    const uint ob = (uint)((((u - XS_UA) >> 2) * nsb * 4 + c) * 256 + ((u - XS_UA) & 3) * 64);
++#endif
++#ifdef XS_WGLA
++    xs_off[i] = xs_a[i] ? (uint)(c * XS_AW + u * 64) : ob;
++#else
++    xs_off[i] = xs_a[i] ? (uint)(((u >> 1) * nch + c) * 128 + (u & 1) * 64) : ob;
++#endif
++    xs_dst[i] = j * (XS_AW + XS_SB) + u * 64;
++  }
++#undef XS_LOAD
++#undef XS_STORE
++#define XS_LOAD(ch)                                                                          \
++  _Pragma("unroll") for (int i = 0; i < XS_UPS; ++i) {                                        \
++    if (XS_ALL || sid + i * XS_NS < XS_U * XS_CPS)                                            \
++      st[i] = as_int8(intel_sub_group_block_read8((XS_IS_A(i) ? apw : XS_BBASE(i)) + xs_off[i])); \
++    xs_off[i] += (XS_IS_A(i) ? XS_ASTEP : XS_BSTEP) * XS_CPS;                                 \
++  }
++#define XS_STORE(b)                                                                          \
++  _Pragma("unroll") for (int i = 0; i < XS_UPS; ++i) {                                        \
++    if (XS_ALL || sid + i * XS_NS < XS_U * XS_CPS) XS_WR(&xs[b][0][0] + xs_dst[i], st[i]);   \
++  }
++#endif
++// -DXS_SPLIT (2026-11-23, the engine's ARC_GEMM_XW_SPLIT, on by default on discrete 8-lane cards; skipzx-lab's local-memory probe, #45: at 4 x 8 the reads and the DPAS
++// overlap, 84 % of peak, but a barrier a chunk cost 37 %): the stage's barrier split, arrive after the stores and
++// wait before the next stage's reads, so a sub-group's next global loads issue while the others finish. The same
++// order of the same stages (two buffers: the wait at a stage's start covers both the stores of its buffer and the
++// reads of the other one, as the barrier did): bit for bit
++#ifdef XS_SPLIT
++#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
++#ifdef XW_EMU
++#define XS_ARRIVE()
++#define XS_WAITB() barrier(CLK_LOCAL_MEM_FENCE)
++#else
++#define XS_ARRIVE() intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE)
++#define XS_WAITB() intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE)
++#endif
++#define XS_STAGE_END() XS_ARRIVE()
++#else
++#define XS_WAITB()
++#define XS_STAGE_END() barrier(CLK_LOCAL_MEM_FENCE)
++#endif
++  if (ch0 < ch1) {  // (s_begin / s_end are the same for the whole work-group: its barriers stay uniform)
++    XS_LOAD(ch0)
++    XS_STORE(0)
++    XS_STAGE_END();
++  }
++  for (int ch = ch0; ch < ch1; ch += XS_CPS) {  // (a stage of XS_CPS chunks)
++    const int cur = ((ch - ch0) / XS_CPS) & 1;
++    const bool more = ch + XS_CPS < ch1;
++#ifndef XS_LATE
++    if (more) { XS_LOAD(ch + XS_CPS) }
++#endif
++    XS_WAITB();  // (XS_SPLIT: this stage's stores, and the other buffer's reads, done)
++#pragma unroll
++    for (int j = 0; j < XS_CPS; ++j) {  // (the stage's chunks in order: the same sums as one chunk a stage)
++      __local const uint* xa = xs[cur][j] + sy * XW_TG * 128;
++      __local const uint* xb = xs[cur][j] + XS_AW + sx * XW_NC * 256;
++      int8 lo0[XW_NC], lo1[XW_NC], hi0[XW_NC], hi1[XW_NC];
++#pragma unroll
++      for (int c = 0; c < XW_NC; ++c) {
++#ifdef XS_BG
++#ifdef XW_GU
++        // (column group c: the gate's output group sx * XW_NCO + c for c < XW_NCO, else the up's of c - XW_NCO, as
++        //  the staged units' offsets)
++        __global const uint* gb = (c < XW_NCO ? wpw : wpu) + (size_t)(ch + j) * XS_BW + (sx * XW_NCO + c % XW_NCO) * 256;
++#else
++        __global const uint* gb = wpw + (size_t)(ch + j) * XS_BW + (sx * XW_NC + c) * 256;
++#endif
++        lo0[c] = as_int8(intel_sub_group_block_read8(gb)), lo1[c] = as_int8(intel_sub_group_block_read8(gb + 64));
++        hi0[c] = as_int8(intel_sub_group_block_read8(gb + 128)), hi1[c] = as_int8(intel_sub_group_block_read8(gb + 192));
++#else
++        lo0[c] = XS_RD(xb + c * 256), lo1[c] = XS_RD(xb + c * 256 + 64);
++        hi0[c] = XS_RD(xb + c * 256 + 128), hi1[c] = XS_RD(xb + c * 256 + 192);
++#endif
++      }
++#pragma unroll
++      for (int t = 0; t < XW_TG; ++t) {
++#ifdef XS_DPASW
++        // -DXS_DPASW (2026-11-23, the A770 GEMM plan after oneDNN's kernel, step 3; ARC_GEMM_XW_DPASW): the split DPAS
++        // (cl_intel_subgroup_split_matrix_multiply_accumulate, dpasw on a fused EU pair). Sub-groups 2k and 2k + 1 of the
++        // work-group (the same sy, sx even and odd: the same tokens, other columns) each read half of the token operand
++        // (a 256-B unit's rows 0-3 or 4-7, components 0-3 of DPAS's row operand) and the hardware exchanges the halves:
++        // each still gets its full 8 x 8 sums, from half the local reads of A. Every call is reached by both sub-groups
++        // (no branch on sx in the loop). The pairing is the driver's: checked at start against the plain form, bit for
++        // bit. On a GPU without XMX (XW_EMU, the laptop's tests) the whole operand is read and the plain DPAS emulated
++#ifdef XW_EMU
++        const int8 a0 = XS_RD(xa + t * 128), a1 = XS_RD(xa + t * 128 + 64);
++#define XS_SMAD(a, b, c) xw8_mad(a, b, c)
++#else
++        const int hh = (sx & 1) * 32;  // (the even sub-group rows 0-3: words 0..31 of a unit; the odd one rows 4-7)
++        const int4 a0 = as_int4(intel_sub_group_block_read4((__local const uint*)(xa + t * 128 + hh)));
++        const int4 a1 = as_int4(intel_sub_group_block_read4((__local const uint*)(xa + t * 128 + 64 + hh)));
++#define XS_SMAD(a, b, c) intel_sub_group_i8_i8_split_matrix_mad_k32((a), (b), (c))
++#endif
++#pragma unroll
++        for (int c = 0; c < XW_NC; ++c) {
++          xacc[t][2 * c] = XS_SMAD(a1, hi0[c], XS_SMAD(a0, lo0[c], xacc[t][2 * c]));
++          xacc[t][2 * c + 1] = XS_SMAD(a1, hi1[c], XS_SMAD(a0, lo1[c], xacc[t][2 * c + 1]));
++        }
++#undef XS_SMAD
++#else
++        const int8 a0 = XS_RD(xa + t * 128), a1 = XS_RD(xa + t * 128 + 64);
++#pragma unroll
++        for (int c = 0; c < XW_NC; ++c) {
++          xacc[t][2 * c] = xw8_mad(a1, hi0[c], xw8_mad(a0, lo0[c], xacc[t][2 * c]));
++          xacc[t][2 * c + 1] = xw8_mad(a1, hi1[c], xw8_mad(a0, lo1[c], xacc[t][2 * c + 1]));
++        }
++#endif
++      }
++    }
++#ifdef XS_LATE
++    // (-DXS_LATE, 2026-11-22: the next stage read after this one's DPAS, not before them, so its staging registers
++    //  are not held through them: the 32 x 48 tile's sums take 192. The same words to the same places)
++    if (more) { XS_LOAD(ch + XS_CPS) }
++#endif
++    if (more) { XS_STORE(cur ^ 1) }
++    XS_STAGE_END();
++  }
++#ifdef XS_SPLIT
++  if (ch0 < ch1) XS_WAITB();  // (the last arrive's wait: arrives and waits in pairs)
++#endif
++#elif defined(XW_DB) && defined(XW_PACKA) && defined(XW_PACKW)
++  // ---- -DXW_DB (ARC_GEMM_XW_DB, 2026-11-20, the A770 row's G3; the Alchemist default for 32-token tiles since 2026-11-21): the packed loop with its loads one step ahead. The
++  //      next token group's A operands are read before this group's DPAS, and at a chunk's last group the next chunk's B
++  //      operands too, so a load's latency is covered by the DPAS before it is needed (the plain loop waits on each
++  //      read where it is used). The same operands reach the same DPAS in the same order: bit for bit the plain loop's.
++  //      Registers: one token group's A (2 x 8 words a lane) and one chunk's B (4 x 8 x XW_NC) more than the plain loop.
++  const int nch = K / 64;
++  __global const uint* apk = (__global const uint*)aq + (size_t)(m0 / 8) * nch * 128;
++  const int ch0 = s_begin * 4, ch1 = s_end * 4;
++  //      -DXW_DB2 (ARC_GEMM_XW_DB=2, 2026-11-21, opt-in): the next chunk's B into the same registers, column group c's
++  //      right after c's last DPAS of the chunk, and the chunk loop unrolled by 4 as the plain loop is. ocloc dg2-g10 at
++  //      256 registers: the form above spills when unrolled (16 x 32: 5,952 bytes at 2, 5,696 at 4), this one does not
++  //      (76 DPAS at 16 x 32, as the plain loop's 65 + its 4 chunks); the same DPAS in the same order, bit for bit.
++#ifdef XW_DB2
++  int8 lo0[XW_NC], lo1[XW_NC], hi0[XW_NC], hi1[XW_NC];
++#else
++  int8 lo0[XW_NC], lo1[XW_NC], hi0[XW_NC], hi1[XW_NC], nlo0[XW_NC], nlo1[XW_NC], nhi0[XW_NC], nhi1[XW_NC];
++#endif
++  int8 na0 = (int8)(0), na1 = (int8)(0);
++  if (ch0 < ch1) {
++#pragma unroll
++    for (int c = 0; c < XW_NC; ++c) {
++      __global const uint* dp = wq + ((size_t)(g0 + c) * nsb * 4 + ch0) * (16 * LS);
++      lo0[c] = as_int8(intel_sub_group_block_read8(dp));
++      lo1[c] = as_int8(intel_sub_group_block_read8(dp + 64));
++      hi0[c] = as_int8(intel_sub_group_block_read8(dp + 128));
++      hi1[c] = as_int8(intel_sub_group_block_read8(dp + 192));
++    }
++    __global const uint* tp = apk + (size_t)ch0 * 128;
++    na0 = as_int8(intel_sub_group_block_read8(tp));
++    na1 = as_int8(intel_sub_group_block_read8(tp + 64));
++  }
++#ifdef XW_DB2
++#pragma unroll 4
++#endif
++  for (int ch = ch0; ch < ch1; ++ch) {
++    XW_ARRIVE();
++#if XW_PF
++    {
++      const int qn = ch + XW_PFD, lane = (int)get_sub_group_local_id();
++      if (qn < ch1) {
++#if XW_PF & 1
++#pragma unroll
++        for (int c = 0; c < XW_NC; ++c) prefetch(wq + ((size_t)(g0 + c) * nsb * 4 + qn) * (16 * LS) + lane * 32, 32);
++#endif
++#if XW_PF & 2
++#pragma unroll
++        for (int t = 0; t < XW_TG; ++t)
++          if (t % XW_WGX == sx) prefetch(apk + ((size_t)t * nch + qn) * 128 + lane * 16, 16);
++#endif
++      }
++    }
++#endif
++    const bool more = ch + 1 < ch1;  // (uniform over the sub-group)
++#pragma unroll
++    for (int t = 0; t < XW_TG; ++t) {
++      const int8 a0 = na0, a1 = na1;
++      // (the next A: token group t + 1 of this chunk, or group 0 of the next chunk)
++      if (t + 1 < XW_TG) {
++        __global const uint* tp = apk + ((size_t)(t + 1) * nch + ch) * 128;
++        na0 = as_int8(intel_sub_group_block_read8(tp));
++        na1 = as_int8(intel_sub_group_block_read8(tp + 64));
++      } else if (more) {
++        __global const uint* tp = apk + (size_t)(ch + 1) * 128;
++        na0 = as_int8(intel_sub_group_block_read8(tp));
++        na1 = as_int8(intel_sub_group_block_read8(tp + 64));
++#ifndef XW_DB2
++#pragma unroll
++        for (int c = 0; c < XW_NC; ++c) {  // (and the next chunk's B)
++          __global const uint* dp = wq + ((size_t)(g0 + c) * nsb * 4 + ch + 1) * (16 * LS);
++          nlo0[c] = as_int8(intel_sub_group_block_read8(dp));
++          nlo1[c] = as_int8(intel_sub_group_block_read8(dp + 64));
++          nhi0[c] = as_int8(intel_sub_group_block_read8(dp + 128));
++          nhi1[c] = as_int8(intel_sub_group_block_read8(dp + 192));
++        }
++#endif
++      }
++#pragma unroll
++      for (int c = 0; c < XW_NC; ++c) {
++        xacc[t][2 * c] = xw8_mad(a1, hi0[c], xw8_mad(a0, lo0[c], xacc[t][2 * c]));
++        xacc[t][2 * c + 1] = xw8_mad(a1, hi1[c], xw8_mad(a0, lo1[c], xacc[t][2 * c + 1]));
++#ifdef XW_DB2
++        if (t + 1 == XW_TG && more) {  // (the next chunk's B for column group c, in place)
++          __global const uint* dp = wq + ((size_t)(g0 + c) * nsb * 4 + ch + 1) * (16 * LS);
++          lo0[c] = as_int8(intel_sub_group_block_read8(dp));
++          lo1[c] = as_int8(intel_sub_group_block_read8(dp + 64));
++          hi0[c] = as_int8(intel_sub_group_block_read8(dp + 128));
++          hi1[c] = as_int8(intel_sub_group_block_read8(dp + 192));
++        }
++#endif
++      }
++    }
++#ifndef XW_DB2
++    if (more) {
++#pragma unroll
++      for (int c = 0; c < XW_NC; ++c) lo0[c] = nlo0[c], lo1[c] = nlo1[c], hi0[c] = nhi0[c], hi1[c] = nhi1[c];
++    }
++#endif
++    XW_WAIT();
++  }
++#elif defined(XW_PACKA) || defined(XW_PACKW)
++  // (the packed layouts: a column group's 4 B operands, then each token group's 2 A operands)
++  const int nch = K / 64;
++  __global const uint* apk = (__global const uint*)aq + (size_t)(m0 / 8) * nch * 128;
++  for (int s = s_begin; s < s_end; ++s) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const int ch = s * 4 + j;
++      XW_ARRIVE();
++#if XW_PF
++      {
++        const int qn = ch + XW_PFD, lane = (int)get_sub_group_local_id();
++        if (qn < s_end * 4) {
++#if XW_PF & 1
++#pragma unroll
++          for (int c = 0; c < XW_NC; ++c) prefetch(wq + ((size_t)(g0 + c) * nsb * 4 + qn) * (16 * LS) + lane * 32, 32);
++#endif
++#if (XW_PF & 2) && defined(XW_PACKA)
++#pragma unroll
++          for (int t = 0; t < XW_TG; ++t)  // (the work-group's XW_WGX column sub-groups share these rows: one each)
++            if (t % XW_WGX == sx) prefetch(apk + ((size_t)t * nch + qn) * 128 + lane * 16, 16);
++#endif
++        }
++      }
++#endif
++#ifndef XW_PACKA
++      int8 al[XW_TG], ah[XW_TG];
++#pragma unroll
++      for (int t = 0; t < XW_TG; ++t) {
++        uint2 r[8];
++#pragma unroll
++        for (int p = 0; p < 8; ++p)
++          r[p] = intel_sub_group_block_read2((__global const uint*)(ap + (size_t)(8 * t + p) * K + ch * 64));
++        al[t] = (int8)(r[0].s0, r[1].s0, r[2].s0, r[3].s0, r[4].s0, r[5].s0, r[6].s0, r[7].s0);
++        ah[t] = (int8)(r[0].s1, r[1].s1, r[2].s1, r[3].s1, r[4].s1, r[5].s1, r[6].s1, r[7].s1);
++      }
++#endif
++      int8 lo0[XW_NC], lo1[XW_NC], hi0[XW_NC], hi1[XW_NC];
++#pragma unroll
++      for (int c = 0; c < XW_NC; ++c) {
++        __global const uint* dp = wq + ((size_t)(g0 + c) * nsb * 4 + ch) * (16 * LS);
++#ifdef XW_PACKW
++        lo0[c] = as_int8(intel_sub_group_block_read8(dp));
++        lo1[c] = as_int8(intel_sub_group_block_read8(dp + 64));
++        hi0[c] = as_int8(intel_sub_group_block_read8(dp + 128));
++        hi1[c] = as_int8(intel_sub_group_block_read8(dp + 192));
++#else
++        const uint8 q0 = intel_sub_group_block_read8(dp), q1 = intel_sub_group_block_read8(dp + 4 * LS);
++        const uint8 q2 = intel_sub_group_block_read8(dp + 8 * LS), q3 = intel_sub_group_block_read8(dp + 12 * LS);
++        lo0[c] = as_int8((uint8)(q0.s0, q0.s2, q0.s4, q0.s6, q1.s0, q1.s2, q1.s4, q1.s6));
++        lo1[c] = as_int8((uint8)(q0.s1, q0.s3, q0.s5, q0.s7, q1.s1, q1.s3, q1.s5, q1.s7));
++        hi0[c] = as_int8((uint8)(q2.s0, q2.s2, q2.s4, q2.s6, q3.s0, q3.s2, q3.s4, q3.s6));
++        hi1[c] = as_int8((uint8)(q2.s1, q2.s3, q2.s5, q2.s7, q3.s1, q3.s3, q3.s5, q3.s7));
++#endif
++      }
++#pragma unroll
++      for (int t = 0; t < XW_TG; ++t) {
++#ifdef XW_PACKA
++        __global const uint* tp = apk + ((size_t)t * nch + ch) * 128;
++        const int8 a0 = as_int8(intel_sub_group_block_read8(tp)), a1 = as_int8(intel_sub_group_block_read8(tp + 64));
++#else
++        const int8 a0 = al[t], a1 = ah[t];
++#endif
++#pragma unroll
++        for (int c = 0; c < XW_NC; ++c) {
++          xacc[t][2 * c] = xw8_mad(a1, hi0[c], xw8_mad(a0, lo0[c], xacc[t][2 * c]));
++          xacc[t][2 * c + 1] = xw8_mad(a1, hi1[c], xw8_mad(a0, lo1[c], xacc[t][2 * c + 1]));
++        }
++      }
++      XW_WAIT();
++    }
++  }
++#else
++  for (int s = s_begin; s < s_end; ++s) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      XW_ARRIVE();
++#if XW_PF & 1
++      {  // (the weights of the chunk XW_PFD ahead, as above; the activations' rows are not in one place here)
++        const int qn = s * 4 + j + XW_PFD, lane = (int)get_sub_group_local_id();
++        if (qn < s_end * 4)
++#pragma unroll
++          for (int c = 0; c < XW_NC; ++c) prefetch(wq + ((size_t)(g0 + c) * nsb * 4 + qn) * (16 * LS) + lane * 32, 32);
++      }
++#endif
++      // ---- the XW_TM tokens' rows of this 64-value chunk: al values 0..31, ah 32..63 (component p = row p's word)
++      int8 al[XW_TG], ah[XW_TG];
++#pragma unroll
++      for (int t = 0; t < XW_TG; ++t) {
++        uint2 r[8];
++#pragma unroll
++        for (int p = 0; p < 8; ++p)
++          r[p] = intel_sub_group_block_read2((__global const uint*)(ap + (size_t)(8 * t + p) * K + s * 256 + j * 64));
++        al[t] = (int8)(r[0].s0, r[1].s0, r[2].s0, r[3].s0, r[4].s0, r[5].s0, r[6].s0, r[7].s0);
++        ah[t] = (int8)(r[0].s1, r[1].s1, r[2].s1, r[3].s1, r[4].s1, r[5].s1, r[6].s1, r[7].s1);
++      }
++      // ---- each column group's 16 words (lo 0..7, hi 8..15) of both halves in 4 reads, used by every row group
++#pragma unroll
++      for (int c = 0; c < XW_NC; ++c) {
++        __global const uint* dp = wq + ((size_t)(g0 + c) * nsb * 4 + s * 4 + j) * (16 * LS);
++        const uint8 q0 = intel_sub_group_block_read8(dp), q1 = intel_sub_group_block_read8(dp + 4 * LS);
++        const uint8 q2 = intel_sub_group_block_read8(dp + 8 * LS), q3 = intel_sub_group_block_read8(dp + 12 * LS);
++        const int8 lo0 = as_int8((uint8)(q0.s0, q0.s2, q0.s4, q0.s6, q1.s0, q1.s2, q1.s4, q1.s6));
++        const int8 lo1 = as_int8((uint8)(q0.s1, q0.s3, q0.s5, q0.s7, q1.s1, q1.s3, q1.s5, q1.s7));
++        const int8 hi0 = as_int8((uint8)(q2.s0, q2.s2, q2.s4, q2.s6, q3.s0, q3.s2, q3.s4, q3.s6));
++        const int8 hi1 = as_int8((uint8)(q2.s1, q2.s3, q2.s5, q2.s7, q3.s1, q3.s3, q3.s5, q3.s7));
++#pragma unroll
++        for (int t = 0; t < XW_TG; ++t) {
++          xacc[t][2 * c] = xw8_mad(ah[t], hi0, xw8_mad(al[t], lo0, xacc[t][2 * c]));
++          xacc[t][2 * c + 1] = xw8_mad(ah[t], hi1, xw8_mad(al[t], lo1, xacc[t][2 * c + 1]));
++        }
++      }
++      XW_WAIT();
++    }
++  }
++#endif
++
++  // ---- the one epilogue, gemm_x8's: the token's scale x the column's x the sum, then the accumulate mode
++  float av[XW_TM / SG];
++#pragma unroll
++  for (int v = 0; v < XW_TM / SG; ++v)
++    av[v] = as_float(intel_sub_group_block_read((__global const uint*)(asc + m0 + SG * v)));
++#ifdef XW_EPI2
++  // -DXW_EPI2 (2026-11-21, opt-in; the A770 plan): the same values a row at a time. A sub-group's XW_NH column blocks
++  // of a row are one run of 8 * XW_NH floats (column g0 * 16 + 8 h + lane), so a row's C is read and written in one
++  // block message of XW_NH words instead of XW_NH messages of 32 bytes spread over the tile, and the accumulate mode
++  // is decided once, not per value. On an A770 the 32 x 32 tiles lost most on up + SwiGLU (xw_peak, skipzx-lab, #45:
++  // 12.67 ms against 7.19 for gate; at 32 x 16 8.13 against 6.67). Every value gets the same operations in the same
++  // order (scale x column scale x sum, then + C or the SwiGLU): bit for bit the epilogue below.
++#if defined(XW_GU)
++  // (XW_GU: output group g0 + c's gate sums in xacc[t][2c], [2c + 1], its up sums XW_NCO groups on. The gate value
++  //  as the gate GEMM stores it (scale x column scale x sum), the up value and the product as the up GEMM's fused
++  //  SwiGLU computes them, a row's 16 x XW_NCO columns in one block message)
++#if XW_NCO == 1
++#define GU_T uint2
++#define GU_WR(p, v) intel_sub_group_block_write2((p), (v))
++#else
++#define GU_T uint4
++#define GU_WR(p, v) intel_sub_group_block_write4((p), (v))
++#endif
++  float dg[2 * XW_NCO], du[2 * XW_NCO];
++#pragma unroll
++  for (int h = 0; h < 2 * XW_NCO; ++h) {
++    dg[h] = as_float(intel_sub_group_block_read(wh + (size_t)(g0 + h / 2) * LS + (h & 1) * SG));
++    du[h] = as_float(intel_sub_group_block_read(whu + (size_t)(g0 + h / 2) * LS + (h & 1) * SG));
++  }
++#pragma unroll
++  for (int t = 0; t < XW_TG; ++t) {
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++      const float as = BCAST(av[t], r);
++      __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + 8 * t + r) * ldc + (size_t)g0 * LS);
++      GU_T o;
++      uint* ow = (uint*)&o;
++#pragma unroll
++      for (int h = 0; h < 2 * XW_NCO; ++h) {
++        const int8 xg = xacc[t][h], xu = xacc[t][h + 2 * XW_NCO];
++        const int ig[8] = {xg.s0, xg.s1, xg.s2, xg.s3, xg.s4, xg.s5, xg.s6, xg.s7};
++        const int iu[8] = {xu.s0, xu.s1, xu.s2, xu.s3, xu.s4, xu.s5, xu.s6, xu.s7};
++        const float gt = as * dg[h] * (float)ig[r];
++        float v = as * du[h] * (float)iu[r];
++        v *= gt / (1.0f + exp(-gt));
++        ow[h] = as_uint(v);
++      }
++      GU_WR(cp, o);
++    }
++  }
++#else
++#if XW_NH == 2
++#define EPI_T uint2
++#define EPI_RD(p) intel_sub_group_block_read2(p)
++#define EPI_WR(p, v) intel_sub_group_block_write2((p), (v))
++#elif XW_NH == 4
++#define EPI_T uint4
++#define EPI_RD(p) intel_sub_group_block_read4(p)
++#define EPI_WR(p, v) intel_sub_group_block_write4((p), (v))
++#else
++#define EPI_T uint8
++#define EPI_RD(p) intel_sub_group_block_read8(p)
++#define EPI_WR(p, v) intel_sub_group_block_write8((p), (v))
++#endif
++  float dc[XW_NH];
++#pragma unroll
++  for (int h = 0; h < XW_NH; ++h)
++    dc[h] = as_float(intel_sub_group_block_read(wh + (size_t)(g0 + h / 2) * LS + (h & 1) * SG));
++#define EPI_ROWS(MODE)                                                                                     \
++  _Pragma("unroll") for (int t = 0; t < XW_TG; ++t) {                                                      \
++    _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                                        \
++      const float as = BCAST(av[t], r);                                                                    \
++      __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + 8 * t + r) * ldc + (size_t)g0 * LS); \
++      EPI_T o;                                                                                             \
++      uint* ow = (uint*)&o;                                                                                \
++      MODE##_LOAD                                                                                          \
++      _Pragma("unroll") for (int h = 0; h < XW_NH; ++h) {                                                  \
++        const int8 x = xacc[t][h];                                                                         \
++        const int is[8] = {x.s0, x.s1, x.s2, x.s3, x.s4, x.s5, x.s6, x.s7};                                \
++        float v = as * dc[h] * (float)is[r];                                                               \
++        MODE##_OP                                                                                          \
++        ow[h] = as_uint(v);                                                                                \
++      }                                                                                                    \
++      EPI_WR(cp, o);                                                                                       \
++    }                                                                                                      \
++  }
++#define EPI_SWI_LOAD o = EPI_RD(cp);
++#define EPI_SWI_OP                     \
++  {                                    \
++    const float gt = as_float(ow[h]);  \
++    v *= gt / (1.0f + exp(-gt));       \
++  }
++  // (store and add share one loop with the add under its per-value condition, as in the plain epilogue: a loop for
++  //  the add alone let -cl-mad-enable fuse the product into it, and split-K sums differed by an ulp (the 125H's
++  //  xw_peak --emu, 23,285 of 65,536 values; FP_CONTRACT OFF does not stop it). XW_EPI2_FMA: that fused form, to
++  //  compare)
++#define EPI_GEN_LOAD \
++  if (accumulate == 1) o = EPI_RD(cp);
++#ifdef XW_EPI2_FMA
++#define EPI_GEN_OP \
++  if (accumulate == 1) v = fma(as * dc[h], (float)is[r], as_float(ow[h]));
++#else
++#define EPI_GEN_OP \
++  if (accumulate == 1) v += as_float(ow[h]);
++#endif
++  if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
++    EPI_ROWS(EPI_SWI)
++  } else {
++    EPI_ROWS(EPI_GEN)
++  }
++#endif  // XW_GU
++#else
++#pragma unroll
++  for (int h = 0; h < XW_NH; ++h) {
++    const int g = g0 + h / 2, hg = h & 1;
++    const float dcol = as_float(intel_sub_group_block_read(wh + (size_t)g * LS + hg * SG));
++#pragma unroll
++    for (int t = 0; t < XW_TG; ++t) {
++      const int8 x = xacc[t][h];
++      const int is[8] = {x.s0, x.s1, x.s2, x.s3, x.s4, x.s5, x.s6, x.s7};
++#pragma unroll
++      for (int r = 0; r < 8; ++r) {
++        const int m = 8 * t + r;
++        const float res = BCAST(av[m / SG], m % SG) * dcol * (float)is[r];
++        __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + m) * ldc + (size_t)g * LS + hg * SG);
++        float v = res;
++        if (accumulate == 1) {
++          v += as_float(intel_sub_group_block_read(cp));
++        } else if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
++          const float gt = as_float(intel_sub_group_block_read(cp));
++          v *= gt / (1.0f + exp(-gt));
++        }
++        intel_sub_group_block_write(cp, as_uint(v));
++      }
++    }
++  }
++#endif
++}
+diff --git a/ggml/src/ggml-sycl/h8/h8.hpp b/ggml/src/ggml-sycl/h8/h8.hpp
+new file mode 100644
+index 00000000..0b31bfad
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8.hpp
+@@ -0,0 +1,463 @@
++// H8 prompt GEMM for Intel Arc A-series (Alchemist, 8-lane XMX) -- int8 DPAS GEMM on Hadamard-rotated operands.
++//
++// The idea and the GEMM kernel (h8/gemm_xw8.cl, loaded here as SPIR-V) are from inferzero (https://github.com/rizagp/inferzero,
++// Apache License 2.0, see h8/LICENSE-inferzero-Apache-2.0.txt): the weights W[N][K] and the activations X[M][K] are rotated
++// along K by an orthonormal Walsh-Hadamard transform in blocks of 1024 values (the same rotation on both sides:
++// (Hx).(Hw) = x.w), then rounded to int8 with one scale per weight column and one per token. The product is
++// C[m][n] = asc[m] * wh[n] * sum_k aq[m][k] * wq[n][k], an exact integer sum per K split, done on the int8 DPAS units.
++//
++// Everything here other than gemm_xw8.cl is new code: the two rotate+quantize+pack kernels and the launcher. The packed
++// operand layouts are the ones gemm_xw8.cl reads with -DXW_PACKA -DXW_PACKW (and -DXS_WGL for the "best" variant),
++// taken from inferzero's bench/xw_peak.cpp.
++//
++// Header only, no ggml dependency (tests/standalone use h8test.cpp).
++#pragma once
++
++#include <sycl/sycl.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace h8 {
++
++namespace syclex = sycl::ext::oneapi::experimental;
++
++constexpr int HB = 1024;  // rotation block along K
++
++struct Variant {
++    const char * name;
++    int          tm;   // tokens per sub-group tile (XW_TM)
++    int          nc;   // column groups per sub-group (XW_NC)
++    int          wgx;  // column sub-groups per work-group (XW_WGX)
++    int          wgy;  // token sub-groups per work-group (XW_WGY)
++    bool         wgl;  // operands in work-group order (-DXS_WGL)
++    const char * spv;  // file name of the SPIR-V
++};
++
++// "slm 32x32 4x4 e2 p": inferzero's reference tile on a discrete 8-lane GPU (97 TOPS at 1024 tokens on an A770)
++static const Variant kVariantRef = { "ref", 32, 2, 4, 4, false, "gemm_xw8_ref.spv" };
++// "slm 32x32 4x8 e2 p wgl split dpasw": its best on the A770 (121 TOPS), M a multiple of 256
++static const Variant kVariantBest = { "best", 32, 2, 4, 8, true, "gemm_xw8_best.spv" };
++
++inline const Variant * find_variant(const char * name) {
++    if (name && !strcmp(name, "best")) {
++        return &kVariantBest;
++    }
++    return &kVariantRef;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// loading the GEMM kernel (OpenCL C compiled to SPIR-V by ocloc, see build_spv.bat)
++
++using Bundle = sycl::kernel_bundle<sycl::bundle_state::executable>;
++
++struct Gemm {
++    Variant                   v{};
++    std::vector<Bundle>       keep;     // the bundles the kernels come from stay alive here
++    std::vector<sycl::kernel> kernels;  // [0] = gemm_xw8
++    bool                      ready    = false;
++    bool                      rev_dims = true;  // OpenCL dim0 = SYCL last dim
++    std::string               info;
++};
++
++inline bool read_file(const std::string & path, std::vector<std::byte> & out) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        return false;
++    }
++    std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    out.resize(b.size());
++    std::memcpy(out.data(), b.data(), b.size());
++    return !out.empty();
++}
++
++// build a SPIR-V kernel bundle, trying the build options in order (the large register file is what the 32x32 tile needs)
++inline bool build_spv(sycl::queue & q, const std::string & path, std::vector<sycl::kernel> & kernels, const std::vector<std::string> & knames,
++                      std::vector<Bundle> * keep, std::string & info) {
++    std::vector<std::byte> spv;
++    if (!read_file(path, spv)) {
++        info = "cannot read " + path;
++        return false;
++    }
++    static const char * const opts[] = { "-cl-intel-256-GRF-per-thread", "-ze-opt-large-register-file", "" };
++    for (const char * o : opts) {
++        try {
++            auto src = syclex::create_kernel_bundle_from_source(q.get_context(), syclex::source_language::spirv, spv);
++            auto exe = o[0] ? syclex::build(src, syclex::properties{ syclex::build_options{ std::string(o) } }) : syclex::build(src);
++            kernels.clear();
++            for (const auto & n : knames) {
++                kernels.push_back(exe.ext_oneapi_get_kernel(n));
++            }
++            if (keep) {
++                keep->push_back(exe);
++            }
++            info = std::string("built ") + path + (o[0] ? std::string(" with build option ") + o : std::string(" without build options (256 GRF NOT requested)"));
++            return true;
++        } catch (const sycl::exception & e) {
++            info = std::string("build of ") + path + " with '" + o + "' failed: " + e.what();
++        }
++    }
++    return false;
++}
++
++// a tiny OpenCL kernel (dims.spv) tells which SYCL nd_range dimension is OpenCL's get_global_id(0)
++inline bool detect_dims(sycl::queue & q, const std::string & dir, bool & rev, std::string & info) {
++    std::vector<sycl::kernel> ks;
++    std::vector<Bundle>       keep;
++    if (!build_spv(q, dir + "/dims.spv", ks, { "dims" }, &keep, info)) {
++        return false;
++    }
++    const int G0 = 32, G1 = 6, L0 = 8, L1 = 3;  // OpenCL global/local sizes of dim 0 and dim 1
++    int *     d  = sycl::malloc_device<int>(G0 * G1 * 4, q);
++    std::vector<int> h(G0 * G1 * 4);
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        const bool r = attempt == 0;  // first: reversed ranges
++        q.memset(d, 0xff, h.size() * 4).wait();
++        q.submit([&](sycl::handler & cgh) {
++             cgh.set_args(d, G0);
++             if (r) {
++                 cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(G1, G0), sycl::range<2>(L1, L0)), ks[0]);
++             } else {
++                 cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(G0, G1), sycl::range<2>(L0, L1)), ks[0]);
++             }
++         }).wait();
++        q.memcpy(h.data(), d, h.size() * 4).wait();
++        bool ok = true;
++        for (int y = 0; y < G1 && ok; ++y) {
++            for (int x = 0; x < G0 && ok; ++x) {
++                const int * p = &h[(y * G0 + x) * 4];  // gid0, gid1, lid0, lid1 as written by the kernel at slot gid1 * G0 + gid0
++                ok            = p[0] == x && p[1] == y && p[2] == x % L0 && p[3] == y % L1;
++            }
++        }
++        if (ok) {
++            rev  = r;
++            info = std::string("dims: OpenCL get_global_id(0) = ") + (r ? "SYCL last dimension (ranges reversed)" : "SYCL dimension 0 (ranges as is)");
++            sycl::free(d, q);
++            return true;
++        }
++    }
++    sycl::free(d, q);
++    info = "dims: no mapping of nd_range onto OpenCL get_global_id matched";
++    return false;
++}
++
++inline bool init(Gemm & g, sycl::queue & q, const std::string & dir, const Variant & v) {
++    g.v = v;
++    std::string i1, i2;
++    if (!detect_dims(q, dir, g.rev_dims, i1)) {
++        g.info = i1;
++        return false;
++    }
++    if (!build_spv(q, dir + "/" + v.spv, g.kernels, { "gemm_xw8" }, &g.keep, i2)) {
++        g.info = i2;
++        return false;
++    }
++    g.info  = i1 + "; " + i2;
++    g.ready = true;
++    return true;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// rotation: an orthonormal Walsh-Hadamard transform of 1024 values by one 64-item work-group (4 sub-groups of 16).
++// Item t holds elements 16t .. 16t+15. 4 stages in registers, 4 across the 16 lanes of a sub-group, 2 across the 4
++// sub-groups through local memory (padded to 17 floats a row: no bank conflicts).
++
++constexpr int SLM_ROW = 17;
++
++inline void rotate_block(float (&v)[16], const int t, const sycl::sub_group & sg, float * slm, const sycl::nd_item<1> & it) {
++#pragma unroll
++    for (int len = 1; len < 16; len <<= 1) {
++#pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            if (!(i & len)) {
++                const float a = v[i], b = v[i | len];
++                v[i]       = a + b;
++                v[i | len] = a - b;
++            }
++        }
++    }
++    const int lane = (int) sg.get_local_id()[0];
++#pragma unroll
++    for (int s = 1; s < 16; s <<= 1) {
++        const bool up = (lane & s) != 0;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            const float o = sycl::permute_group_by_xor(sg, v[i], (unsigned) s);
++            v[i]          = up ? (o - v[i]) : (v[i] + o);
++        }
++    }
++    it.barrier(sycl::access::fence_space::local_space);  // (the previous block's reads are done)
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++        slm[t * SLM_ROW + i] = v[i];
++    }
++    it.barrier(sycl::access::fence_space::local_space);
++    const int p  = t & 15;
++    const int hi = t >> 4;
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++        const float a0 = slm[(p) *SLM_ROW + i], a1 = slm[(p + 16) * SLM_ROW + i], a2 = slm[(p + 32) * SLM_ROW + i], a3 = slm[(p + 48) * SLM_ROW + i];
++        float r = a0 + a1 + a2 + a3;
++        if (hi == 1) {
++            r = a0 - a1 + a2 - a3;
++        } else if (hi == 2) {
++            r = a0 + a1 - a2 - a3;
++        } else if (hi == 3) {
++            r = a0 - a1 - a2 + a3;
++        }
++        v[i] = r * (1.0f / 32.0f);  // 1 / sqrt(1024)
++    }
++}
++
++inline int quant8(float x, float inv) {
++    int q = (int) sycl::rint(x * inv);
++    return q < -127 ? -127 : (q > 127 ? 127 : q);
++}
++
++inline uint32_t pack4(const float (&v)[16], int j, float inv) {
++    return (uint32_t) (quant8(v[4 * j], inv) & 0xff) | ((uint32_t) (quant8(v[4 * j + 1], inv) & 0xff) << 8) |
++           ((uint32_t) (quant8(v[4 * j + 2], inv) & 0xff) << 16) | ((uint32_t) (quant8(v[4 * j + 3], inv) & 0xff) << 24);
++}
++
++
++// the 16 values k = b * 1024 + 16 t .. +15 of weight column n (g = n / 16, lane16 = n % 16), rounded with inv, as 4 packed words
++inline void store_w16(uint32_t * out, const float (&v)[16], float inv, int64_t g, int lane16, int64_t b, int t, int64_t nch, bool wgl, int ncg) {
++    const int64_t c = b * 16 + (t >> 2);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int w  = 4 * (t & 3) + j;
++        const int bb = 2 * (w / 8) + lane16 / 8;
++        const int ii = w % 8;
++        const int l  = lane16 % 8;
++        int64_t idx;
++        if (wgl) {
++            idx = (((g / ncg) * nch + c) * (int64_t) (ncg * 4) + (g % ncg) * 4 + bb) * 64 + ii * 8 + l;
++        } else {
++            idx = (g * nch + c) * 256 + bb * 64 + ii * 8 + l;
++        }
++        out[idx] = pack4(v, j, inv);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// weights: W[N][K] fp16 (row n = one output column) -> column scale wh[n] and the packed int8 words
++
++// pass 1: wh[n] = max |H w_n| / 127 (1 if the column is all zero)
++inline void weights_colscale(sycl::queue & q, const sycl::half * W, float * wh, int64_t N, int64_t K) {
++    q.submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> slm(sycl::range<1>(64 * SLM_ROW), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(N * 64), sycl::range<1>(64)),
++                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                             const int      t  = (int) it.get_local_id(0);
++                             const int64_t  n  = it.get_group(0);
++                             const auto     sg = it.get_sub_group();
++                             const sycl::half * wr = W + n * K;
++                             float mx = 0.0f;
++                             for (int64_t b = 0; b < K / HB; ++b) {
++                                 float v[16];
++#pragma unroll
++                                 for (int i = 0; i < 16; ++i) {
++                                     v[i] = (float) wr[b * HB + 16 * t + i];
++                                 }
++                                 rotate_block(v, t, sg, slm.get_multi_ptr<sycl::access::decorated::no>().get(), it);
++#pragma unroll
++                                 for (int i = 0; i < 16; ++i) {
++                                     mx = sycl::fmax(mx, sycl::fabs(v[i]));
++                                 }
++                             }
++                             mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
++                             if (t == 0) {
++                                 wh[n] = mx > 0.0f ? mx * (1.0f / 127.0f) : 1.0f;
++                             }
++                         });
++    });
++}
++
++// pass 2: rotate again, round to int8 with the column's scale, write the packed words.
++// plain layout (ref):  word ((g * nch + c) * 256 + b * 64 + i * 8 + l)
++// work-group layout:   word ((((g / ncg) * nch + c) * (ncg * 4) + (g % ncg) * 4 + b) * 64 + i * 8 + l)
++// with g = n / 16, c = chunk of 64 values, w = word in the chunk (0..15), lane16 = n % 16,
++// b = 2 * (w / 8) + lane16 / 8, i = w % 8, l = lane16 % 8
++inline void weights_pack(sycl::queue & q, const sycl::half * W, const float * wh, uint32_t * out, int64_t N, int64_t K, bool wgl, int ncg) {
++    const int64_t nch = K / 64;
++    q.submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> slm(sycl::range<1>(64 * SLM_ROW), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(N * 64), sycl::range<1>(64)),
++                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                             const int      t  = (int) it.get_local_id(0);
++                             const int64_t  n  = it.get_group(0);
++                             const auto     sg = it.get_sub_group();
++                             const sycl::half * wr = W + n * K;
++                             const float inv = 1.0f / wh[n];
++                             const int64_t g = n / 16;
++                             const int lane16 = (int) (n % 16);
++                             for (int64_t b = 0; b < K / HB; ++b) {
++                                 float v[16];
++#pragma unroll
++                                 for (int i = 0; i < 16; ++i) {
++                                     v[i] = (float) wr[b * HB + 16 * t + i];
++                                 }
++                                 rotate_block(v, t, sg, slm.get_multi_ptr<sycl::access::decorated::no>().get(), it);
++                                 store_w16(out, v, inv, g, lane16, b, t, nch, wgl, ncg);
++                             }
++                         });
++    });
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// activations: X[M][K] f32 (token m = row m), rows >= M zero -> asc[m] and the packed int8 words of the padded Mpad rows
++// plain layout (ref):  word ((((m / 8) * nch + c) * 128) + h * 64 + (m % 8) * 8 + l)
++// work-group layout:   word (((r * nch + c) * ua + u) * 64 + (m % 8) * 8 + l), tg = tm / 8, r = (m / 8) / (wgy * tg),
++//                      u = ((m / 8) % (wgy * tg)) * 2 + h, ua = wgy * tg * 2
++// with c = chunk of 64 values, h = half (values 0..31 / 32..63) of the chunk, l = word in the half (0..7)
++inline void acts_pack(sycl::queue & q, const float * X, float * asc, uint32_t * out, int64_t M, int64_t Mpad, int64_t K, bool wgl, int tm, int wgy) {
++    const int64_t nch = K / 64;
++    const int     tg  = tm / 8;
++    q.submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> slm(sycl::range<1>(64 * SLM_ROW), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(Mpad * 64), sycl::range<1>(64)),
++                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                             const int     t  = (int) it.get_local_id(0);
++                             const int64_t m  = it.get_group(0);
++                             const auto    sg = it.get_sub_group();
++                             float * sp = slm.get_multi_ptr<sycl::access::decorated::no>().get();
++                             const bool real = m < M;
++                             const float * xr = X + m * K;
++                             float mx = 0.0f;
++                             for (int pass = 0; pass < 2; ++pass) {
++                                 const float inv = (pass == 1 && mx > 0.0f) ? 127.0f / mx : 0.0f;
++                                 for (int64_t b = 0; b < K / HB; ++b) {
++                                     float v[16];
++#pragma unroll
++                                     for (int i = 0; i < 16; ++i) {
++                                         v[i] = real ? xr[b * HB + 16 * t + i] : 0.0f;
++                                     }
++                                     rotate_block(v, t, sg, sp, it);
++                                     if (pass == 0) {
++#pragma unroll
++                                         for (int i = 0; i < 16; ++i) {
++                                             mx = sycl::fmax(mx, sycl::fabs(v[i]));
++                                         }
++                                     } else {
++                                         const int64_t c  = b * 16 + (t >> 2);
++                                         const int     h  = (t & 3) >> 1;
++#pragma unroll
++                                         for (int j = 0; j < 4; ++j) {
++                                             const int l = 4 * (t & 1) + j;
++                                             int64_t idx;
++                                             if (wgl) {
++                                                 const int64_t r = (m / 8) / (wgy * tg);
++                                                 const int64_t u = ((m / 8) % (wgy * tg)) * 2 + h;
++                                                 idx = ((r * nch + c) * (int64_t) (wgy * tg * 2) + u) * 64 + (m % 8) * 8 + l;
++                                             } else {
++                                                 idx = ((m / 8) * nch + c) * 128 + h * 64 + (m % 8) * 8 + l;
++                                             }
++                                             out[idx] = pack4(v, j, inv);
++                                         }
++                                     }
++                                 }
++                                 if (pass == 0) {
++                                     mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
++                                     if (t == 0) {
++                                         asc[m] = mx > 0.0f ? mx * (1.0f / 127.0f) : 0.0f;
++                                     }
++                                 }
++                             }
++                         });
++    });
++}
++
++// rows of a padded result C[Mpad][N] -> dst rows (row stride ldc floats)
++inline void copy_rows(sycl::queue & q, const float * C, float * dst, int64_t M, int64_t N, int64_t ldc) {
++    q.parallel_for(sycl::range<1>(M * N), [=](sycl::id<1> id) {
++        const int64_t m = id[0] / N, n = id[0] % N;
++        dst[m * ldc + n] = C[m * N + n];
++    });
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// the launcher
++
++struct Scratch {
++    uint32_t * wq  = nullptr;  // packed weights, N * K bytes
++    float *    wh  = nullptr;  // N column scales
++    uint32_t * aq  = nullptr;  // packed activations, Mpad * K bytes
++    float *    asc = nullptr;  // Mpad token scales
++    float *    ctmp = nullptr; // Mpad * N floats, only when Mpad != M
++};
++
++inline int64_t pad_m(const Variant & v, int64_t M) {
++    const int64_t tile = (int64_t) v.tm * v.wgy;
++    return (M + tile - 1) / tile * tile;
++}
++
++inline bool eligible(const Variant & v, int64_t N, int64_t K) {
++    return K % HB == 0 && N % (16 * v.nc * v.wgx) == 0;
++}
++
++inline size_t wq_bytes(int64_t N, int64_t K) { return (size_t) N * K; }
++inline size_t aq_bytes(const Variant & v, int64_t M, int64_t K) { return (size_t) pad_m(v, M) * K; }
++
++// timing hooks for the test: called with a stage name after submitting it (the caller may wait and time)
++struct Hooks {
++    void (*stage)(const char * name, void * user) = nullptr;
++    void * user                                   = nullptr;
++};
++
++// C[m * ldc + n] = sum_k X[m][K] * W[n][K]   (m < M, n < N), through the int8 DPAS GEMM
++inline void mul_mat(Gemm & g, sycl::queue & q, const sycl::half * W, const float * X, float * C, int64_t M, int64_t N, int64_t K, int64_t ldc,
++                    Scratch & s, bool weights_ready = false, const Hooks * hooks = nullptr,
++                    bool acts_ready = false, void (*act_fn)(sycl::queue &, const float *, float *, uint32_t *, int64_t, int64_t, int64_t, bool, int, int) = nullptr) {
++    const Variant & v    = g.v;
++    const int64_t   Mp   = pad_m(v, M);
++    const int       ncg  = v.wgx * v.nc;
++    auto stage = [&](const char * n) {
++        if (hooks && hooks->stage) {
++            hooks->stage(n, hooks->user);
++        }
++    };
++    if (!weights_ready) {
++        weights_colscale(q, W, s.wh, N, K);
++        stage("w_colscale");
++        weights_pack(q, W, s.wh, s.wq, N, K, v.wgl, ncg);
++        stage("w_pack");
++    }
++    if (!acts_ready) {
++        (act_fn ? act_fn : acts_pack)(q, X, s.asc, s.aq, M, Mp, K, v.wgl, v.tm, v.wgy);
++    }
++    stage("a_pack");
++
++    float *       Cout = Mp == M ? C : s.ctmp;
++    const int64_t Cld  = Mp == M ? ldc : N;
++    const int     nsb  = (int) (K / 256);
++    const int     splits = K > 8192 ? (nsb + 16) / 17 : 1;  // (pieces of 17 superblocks: the int sums stay exact in f32)
++    const int64_t nb   = N / (16 * v.nc);
++    const int64_t gws0 = 8 * nb * (Mp / v.tm / v.wgy), gws1 = v.wgy;  // OpenCL dim 0, dim 1
++    const int64_t lws0 = 8 * v.wgx, lws1 = v.wgy;
++    for (int sp = 0; sp < splits; ++sp) {
++        const int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, acc = sp == 0 ? 0 : 1;
++        q.submit([&](sycl::handler & cgh) {
++            cgh.set_args((const uint32_t *) s.wq, (const uint32_t *) s.wh, (const char *) s.aq, (const float *) s.asc, Cout, (int) Mp, (int) N, (int) K,
++                         (int) Cld, 0, acc, 4, s0, s1);
++            if (g.rev_dims) {
++                cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(gws1, gws0), sycl::range<2>(lws1, lws0)), g.kernels[0]);
++            } else {
++                cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(gws0, gws1), sycl::range<2>(lws0, lws1)), g.kernels[0]);
++            }
++        });
++    }
++    stage("gemm");
++    if (Mp != M) {
++        copy_rows(q, s.ctmp, C, M, N, ldc);
++        stage("copy");
++    }
++}
++
++}  // namespace h8
+diff --git a/ggml/src/ggml-sycl/h8/h8_act_reg.hpp b/ggml/src/ggml-sycl/h8/h8_act_reg.hpp
+new file mode 100644
+index 00000000..8c008035
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8_act_reg.hpp
+@@ -0,0 +1,89 @@
++// Activation preparation in registers (inferzero's h8r_act, Apache-2.0): a work-group per token, a sub-group per
++// 1024-block, 64 values per lane (one whole 64-value chunk). Same output as h8::acts_pack. Include after h8_reg.hpp.
++#pragma once
++
++#include "h8_reg.hpp"
++
++namespace h8 {
++
++inline void acts_reg(sycl::queue & q, const float * X, float * asc, uint32_t * out, int64_t M, int64_t Mpad, int64_t K, bool wgl, int tm, int wgy) {
++    const int64_t nch  = K / 64;
++    const int64_t nblk = K / HB;
++    const int     tg   = tm / 8;
++    q.submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(
++            sycl::nd_range<1>(sycl::range<1>(Mpad * nblk * 16), sycl::range<1>(nblk * 16)),
++#ifndef H8_NO_GRF
++            sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> },
++#endif
++            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                const auto    sg = it.get_sub_group();
++                const int     bk = (int) sg.get_group_id()[0];
++                const int     l  = (int) sg.get_local_id()[0];
++                const int64_t m  = it.get_group(0);
++                float         v[64];
++                if (m < M) {
++                    const float * xr = X + m * K + (int64_t) bk * HB + 64 * l;
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        v[j] = xr[j];
++                    }
++                } else {
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        v[j] = 0.0f;
++                    }
++                }
++#pragma unroll
++                for (int h = 1; h < 64; h <<= 1) {
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        if ((j & h) == 0) {
++                            const float a = v[j], b = v[j + h];
++                            v[j]     = a + b;
++                            v[j + h] = a - b;
++                        }
++                    }
++                }
++#pragma unroll
++                for (int h = 1; h < 16; h <<= 1) {
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        const float o = sycl::permute_group_by_xor(sg, v[j], h);
++                        v[j]          = (l & h) ? (o - v[j]) : (v[j] + o);
++                    }
++                }
++                float mx = 0.0f;
++#pragma unroll
++                for (int j = 0; j < 64; ++j) {
++                    mx = sycl::fmax(mx, sycl::fabs(v[j]));
++                }
++                mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>()) * (1.0f / 32.0f);
++                const float inv = mx > 0.0f ? (127.0f / 32.0f) / mx : 0.0f;
++                if (it.get_local_id(0) == 0) {
++                    asc[m] = mx > 0.0f ? mx * (1.0f / 127.0f) : 0.0f;
++                }
++                const int64_t c = (int64_t) bk * 16 + l;
++#pragma unroll
++                for (int w = 0; w < 16; ++w) {
++                    uint32_t word = 0;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float r = sycl::clamp(sycl::rint(v[4 * w + j] * inv), -127.0f, 127.0f);
++                        word |= (uint32_t) (uint8_t) (int8_t) (int) r << (8 * j);
++                    }
++                    int64_t idx;
++                    if (wgl) {
++                        const int64_t rr = (m / 8) / (wgy * tg);
++                        const int64_t u  = ((m / 8) % (wgy * tg)) * 2 + w / 8;
++                        idx = ((rr * nch + c) * (int64_t) (wgy * tg * 2) + u) * 64 + (m % 8) * 8 + w % 8;
++                    } else {
++                        idx = ((m / 8) * nch + c) * 128 + (w / 8) * 64 + (m % 8) * 8 + w % 8;
++                    }
++                    out[idx] = word;
++                }
++            });
++    });
++}
++
++}  // namespace h8
+diff --git a/ggml/src/ggml-sycl/h8/h8_fused.hpp b/ggml/src/ggml-sycl/h8/h8_fused.hpp
+new file mode 100644
+index 00000000..d91c74ce
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8_fused.hpp
+@@ -0,0 +1,107 @@
++// H8 weights, fused: quantized weight rows -> dequantize -> rotate -> int8 -> packed words, in one kernel.
++// No fp16 copy of the weight is written or read (the unfused path moves ~7 bytes per weight, this one ~1.4).
++//
++// Include after ggml-sycl's dequantize.hpp (dfloat2, dequantize_kernel_t and the pair-wise dequantize_* functions: the
++// same functions the default fp16 conversion and the mat-vec kernels use, so the values are the default path's, rounded
++// through dfloat exactly like it) and after h8.hpp.
++//
++// One 64-item work-group per weight column. The column is rotated block by block, the rotated values wait in local
++// memory as fp16 (K * 2 bytes, K <= FUSED_MAX_K), the column's scale comes from their maximum, then the same items
++// round their own 16 values per block and write the packed words (h8::store_w16).
++#pragma once
++
++#include "h8.hpp"
++
++namespace h8 {
++
++constexpr int64_t FUSED_MAX_K = 24576;  // 48 KB of local memory for the rotated column
++
++// 16 consecutive values k0 .. k0 + 15 of a row (k0 a multiple of 16): qr == 1 types give the values iqs, iqs + 1 per call,
++// qr == 2 types (Q4_0 ...: low nibbles are the first half of the block, high nibbles the second) give iqs and iqs + qk / 2
++template <int qk, int qr, dequantize_kernel_t dq>
++inline void fetch16(const char * row, int64_t k0, float (&val)[16]) {
++    const int64_t ib = k0 / qk;
++    const int     p  = (int) (k0 % qk);
++    if constexpr (qr == 1) {
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            dfloat2 v;
++            dq(row, ib, p + 2 * j, v);
++            val[2 * j]     = (float) v.x();
++            val[2 * j + 1] = (float) v.y();
++        }
++    } else {
++#pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            const int pos = p + i;
++            dfloat2   v;
++            if (pos < qk / 2) {
++                dq(row, ib, pos, v);
++                val[i] = (float) v.x();
++            } else {
++                dq(row, ib, pos - qk / 2, v);
++                val[i] = (float) v.y();
++            }
++        }
++    }
++}
++
++inline bool fused_eligible(int64_t K) {
++    return K % HB == 0 && K <= FUSED_MAX_K;
++}
++
++// wq: N rows of row_bytes; wh: N column scales out; out: packed words (the layout of h8::weights_pack)
++template <int qk, int qr, dequantize_kernel_t dq>
++inline void weights_pack_fused(sycl::queue & q, const char * Wq, size_t row_bytes, float * wh, uint32_t * out, int64_t N, int64_t K, bool wgl, int ncg, int exp = 0) {
++    const int64_t nch = K / 64;
++    q.submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1>      slm(sycl::range<1>(64 * SLM_ROW), cgh);
++        sycl::local_accessor<sycl::half, 1> col(sycl::range<1>(K), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(N * 64), sycl::range<1>(64)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            const int     t      = (int) it.get_local_id(0);
++            const int64_t n      = it.get_group(0);
++            const auto    sg     = it.get_sub_group();
++            float *       sp     = slm.get_multi_ptr<sycl::access::decorated::no>().get();
++            sycl::half *  cp     = col.get_multi_ptr<sycl::access::decorated::no>().get();
++            const char *  row    = Wq + (size_t) n * row_bytes;
++            float         mx     = 0.0f;
++            for (int64_t b = 0; b < K / HB; ++b) {
++                float v[16];
++                if (exp & 2) {
++#pragma unroll
++                    for (int i = 0; i < 16; ++i) v[i] = (float) ((t + i + (int) b) & 15) - 7.5f;
++                } else {
++                    fetch16<qk, qr, dq>(row, b * HB + 16 * t, v);
++                }
++                rotate_block(v, t, sg, sp, it);
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    mx                            = sycl::fmax(mx, sycl::fabs(v[i]));
++                    cp[b * HB + 16 * t + i] = sycl::half(v[i]);
++                }
++            }
++            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
++            const float scale = mx > 0.0f ? mx * (1.0f / 127.0f) : 1.0f;
++            const float inv   = 1.0f / scale;
++            if (t == 0) {
++                wh[n] = scale;
++            }
++            const int64_t g      = n / 16;
++            const int     lane16 = (int) (n % 16);
++            for (int64_t b = 0; b < K / HB; ++b) {  // (each item reads back only what it wrote: no barrier needed)
++                float v[16];
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    v[i] = (float) cp[b * HB + 16 * t + i];
++                }
++                if (exp & 1) {
++                    if (v[0] == 12345.0f) out[t] = 1;  // (keeps the loads alive, writes nothing in practice)
++                } else {
++                    store_w16(out, v, inv, g, lane16, b, t, nch, wgl, ncg);
++                }
++            }
++        });
++    });
++}
++
++}  // namespace h8
+diff --git a/ggml/src/ggml-sycl/h8/h8_reg.hpp b/ggml/src/ggml-sycl/h8/h8_reg.hpp
+new file mode 100644
+index 00000000..02ff7689
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8_reg.hpp
+@@ -0,0 +1,110 @@
++// Weight preparation in registers (the structure of inferzero's h8r_colmax / h8r_decode, rot.cl, Apache-2.0):
++// one sub-group = one 1024-block of one column (64 values per lane, no local memory or barrier in the rotation),
++// a 256-item work-group = 16 columns, which then writes the packed words in contiguous (coalesced) stores.
++// Column maxima are computed once per weight (colmax pass) and cached by the caller.
++// Include after h8_fused.hpp.
++#pragma once
++
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++#include "h8_fused.hpp"
++
++namespace h8 {
++
++template <int qk, int qr, dequantize_kernel_t dq, bool COLMAX>
++inline void weights_reg(sycl::queue & q, const char * Wq, size_t row_bytes, float * col, float * wh, uint32_t * out, int64_t N, int64_t K, bool wgl, int ncg) {
++    const int64_t nch  = K / 64;
++    const int64_t nblk = K / HB;
++    q.submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(COLMAX ? 1 : 4096), cgh);
++        cgh.parallel_for(
++            sycl::nd_range<2>(sycl::range<2>(nblk, N / 16 * 256), sycl::range<2>(1, 256)),
++#ifndef H8_NO_GRF  // (the CPU check has no register-file property)
++            sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> },
++#endif
++            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
++                const auto    sg  = it.get_sub_group();
++                const int     c   = (int) sg.get_group_id()[0];
++                const int     l   = (int) sg.get_local_id()[0];
++                const int64_t blk = it.get_group(0);
++                const int64_t g   = it.get_group(1);
++                const int64_t n   = g * 16 + c;
++                const char *  row = Wq + (size_t) n * row_bytes;
++                float         v[64];
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    float t16[16];
++                    fetch16<qk, qr, dq>(row, blk * HB + 64 * l + 16 * i, t16);
++#pragma unroll
++                    for (int j = 0; j < 16; ++j) {
++                        v[16 * i + j] = t16[j];
++                    }
++                }
++#pragma unroll
++                for (int h = 1; h < 64; h <<= 1) {
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        if ((j & h) == 0) {
++                            const float a = v[j], b = v[j + h];
++                            v[j]     = a + b;
++                            v[j + h] = a - b;
++                        }
++                    }
++                }
++#pragma unroll
++                for (int h = 1; h < 16; h <<= 1) {
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        const float o = sycl::permute_group_by_xor(sg, v[j], h);
++                        v[j]          = (l & h) ? (o - v[j]) : (v[j] + o);
++                    }
++                }
++                if constexpr (COLMAX) {
++                    float mx = 0.0f;
++#pragma unroll
++                    for (int j = 0; j < 64; ++j) {
++                        mx = sycl::fmax(mx, sycl::fabs(v[j]));
++                    }
++                    mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>()) * (1.0f / 32.0f);
++                    if (l == 0) {
++                        sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(col[n]);
++                        a.fetch_max(mx);
++                    }
++                } else {
++                    const float cm    = col[n];
++                    const float scale = cm > 0.0f ? cm * (1.0f / 127.0f) : 1.0f;
++                    const float inv   = (1.0f / 32.0f) / scale;
++                    if (l == 0 && blk == 0) {
++                        wh[n] = scale;
++                    }
++                    uint32_t * sl = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
++                    // lane l holds the 64-value chunk l of this block: word w of column c at sl[l * 256 + w * 16 + c]
++#pragma unroll
++                    for (int w = 0; w < 16; ++w) {
++                        uint32_t word = 0;
++#pragma unroll
++                        for (int j = 0; j < 4; ++j) {
++                            const float r = sycl::clamp(sycl::rint(v[4 * w + j] * inv), -127.0f, 127.0f);
++                            word |= (uint32_t) (uint8_t) (int8_t) (int) r << (8 * j);
++                        }
++                        sl[l * 256 + w * 16 + c] = word;
++                    }
++                    sycl::group_barrier(it.get_group());
++                    // contiguous stores: item p of the work-group writes position p of every chunk's 256 words
++                    const int p  = (int) it.get_local_id(1);
++                    const int bb = p / 64, ii = (p / 8) % 8, l8 = p % 8;
++                    const int w  = (bb / 2) * 8 + ii;
++                    const int cc = (bb % 2) * 8 + l8;
++#pragma unroll
++                    for (int ch = 0; ch < 16; ++ch) {
++                        const int64_t chunk = blk * 16 + ch;
++                        const int64_t idx   = wgl ? (((g / ncg) * nch + chunk) * (int64_t) (ncg * 4) + (g % ncg) * 4) * 64 + p
++                                                  : (g * nch + chunk) * 256 + p;
++                        out[idx] = sl[ch * 256 + w * 16 + cc];
++                    }
++                }
++            });
++    });
++}
++
++}  // namespace h8
+diff --git a/ggml/src/ggml-sycl/h8/h8fusedcheck.cpp b/ggml/src/ggml-sycl/h8/h8fusedcheck.cpp
+new file mode 100644
+index 00000000..26ca9da1
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8fusedcheck.cpp
+@@ -0,0 +1,151 @@
++// Checks the fused quantized-weight packer (h8_fused.hpp) for every supported type against a host model: ggml's own CPU
++// dequantization (to_float) of the same quantized rows, rounded through the kernel's dfloat, then inferzero's layouts.
++// Meant for the CPU OpenCL device (no GPU):  set ONEAPI_DEVICE_SELECTOR=opencl:cpu
++// Built with ggml-sycl's include paths and linked to ggml-base (quantization + type traits), see build_h8fusedcheck.bat.
++#define _CRT_SECURE_NO_WARNINGS
++#define H8_NO_GRF
++#include "ggml.h"
++#include "ggml-sycl/common.hpp"
++#include "ggml-sycl/dequantize.hpp"
++#include "ggml-sycl/h8/h8_fused.hpp"
++#include "ggml-sycl/h8/h8_reg.hpp"
++#include "ggml-sycl/h8/h8_act_reg.hpp"
++#include <array>
++#include <random>
++
++static void fwht_orth(std::vector<double> & x) {
++    for (size_t len = 1; len < x.size(); len <<= 1)
++        for (size_t i = 0; i < x.size(); i += 2 * len)
++            for (size_t j = i; j < i + len; ++j) { double a = x[j], b = x[j + len]; x[j] = a + b; x[j + len] = a - b; }
++    for (auto & v : x) v /= 32.0;
++}
++static int q8(double x, double inv) { long q = std::lround(std::nearbyint(x * inv)); return (int) std::max(-127L, std::min(127L, q)); }
++
++template <int qk, int qr, dequantize_kernel_t dq>
++static void launch(sycl::queue & q, const char * w, size_t rb, float * wh, uint32_t * out, int64_t N, int64_t K, bool wgl, int ncg) {
++    float * col = sycl::malloc_device<float>(N, q);
++    q.fill(col, 0.0f, N);
++    h8::weights_reg<qk, qr, dq, true>(q, w, rb, col, wh, out, N, K, wgl, ncg);
++    h8::weights_reg<qk, qr, dq, false>(q, w, rb, col, wh, out, N, K, wgl, ncg);
++    q.wait();
++    sycl::free(col, q);
++}
++
++struct T { ggml_type type; const char * name; void (*run)(sycl::queue &, const char *, size_t, float *, uint32_t *, int64_t, int64_t, bool, int); };
++
++int main() {
++    sycl::queue q{ sycl::cpu_selector_v, sycl::property::queue::in_order() };
++    printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
++    const T types[] = {
++        { GGML_TYPE_Q8_0, "q8_0", launch<QK8_0, QR8_0, dequantize_q8_0> },
++        { GGML_TYPE_Q4_0, "q4_0", launch<QK4_0, QR4_0, dequantize_q4_0> },
++        { GGML_TYPE_Q4_1, "q4_1", launch<QK4_1, QR4_1, dequantize_q4_1> },
++        { GGML_TYPE_Q5_0, "q5_0", launch<QK5_0, QR5_0, dequantize_q5_0> },
++        { GGML_TYPE_Q5_1, "q5_1", launch<QK5_1, QR5_1, dequantize_q5_1> },
++        { GGML_TYPE_IQ4_NL, "iq4_nl", launch<QK4_NL, 1, dequantize_iq4_nl> },
++        { GGML_TYPE_IQ4_XS, "iq4_xs", launch<QK_K, 1, dequantize_iq4_xs> },
++        { GGML_TYPE_IQ3_S, "iq3_s", launch<QK_K, 1, dequantize_iq3_s> },
++        { GGML_TYPE_IQ3_XXS, "iq3_xxs", launch<QK_K, 1, dequantize_iq3_xxs> },
++        { GGML_TYPE_IQ2_S, "iq2_s", launch<QK_K, 1, dequantize_iq2_s> },
++        { GGML_TYPE_IQ2_XS, "iq2_xs", launch<QK_K, 1, dequantize_iq2_xs> },
++        { GGML_TYPE_IQ2_XXS, "iq2_xxs", launch<QK_K, 1, dequantize_iq2_xxs> },
++        { GGML_TYPE_IQ1_S, "iq1_s", launch<QK_K, 1, dequantize_iq1_s> },
++        { GGML_TYPE_IQ1_M, "iq1_m", launch<QK_K, 1, dequantize_iq1_m> },
++    };
++    const int64_t N = 128, K = 2048;
++    std::mt19937 rng(11);
++    std::normal_distribution<float> nd(0, 1);
++    std::vector<float> src(N * K), imat(K, 1.0f);
++    for (auto & x : src) x = 0.05f * nd(rng) * (rng() % 61 == 0 ? 6.0f : 1.0f);
++    int fails = 0;
++    for (const T & t : types) {
++        ggml_quantize_init(t.type);
++        const size_t rb = ggml_row_size(t.type, K);
++        std::vector<char> qd(rb * N);
++        const float * im = ggml_quantize_requires_imatrix(t.type) ? imat.data() : nullptr;
++        ggml_quantize_chunk(t.type, src.data(), qd.data(), 0, N, K, im);
++        const ggml_type_traits * tr = ggml_get_type_traits(t.type);
++        // host model
++        std::vector<int8_t> wq8(N * K);
++        std::vector<float> whost(N);
++        std::vector<float> row(K);
++        for (int64_t n = 0; n < N; ++n) {
++            tr->to_float(qd.data() + n * rb, row.data(), K);
++            std::vector<double> rot(K); double mx = 0;
++            for (int64_t b = 0; b < K / 1024; ++b) {
++                std::vector<double> x(1024);
++                for (int i = 0; i < 1024; ++i) x[i] = (float) sycl::half(row[b * 1024 + i]);  // (dfloat is half)
++                fwht_orth(x);
++                for (int i = 0; i < 1024; ++i) { rot[b * 1024 + i] = x[i]; mx = std::max(mx, std::fabs(x[i])); }
++            }
++            whost[n] = mx > 0 ? (float) (mx / 127.0) : 1.0f;
++            for (int64_t k = 0; k < K; ++k) wq8[n * K + k] = (int8_t) q8(rot[k], 1.0 / whost[n]);
++        }
++        const int64_t nch = K / 64, ng = N / 16;
++        std::vector<uint32_t> wq(ng * nch * 256);
++        for (int64_t n = 0; n < N; ++n)
++            for (int64_t c = 0; c < nch; ++c)
++                for (int w = 0; w < 16; ++w) {
++                    uint32_t word = 0;
++                    for (int j = 0; j < 4; ++j) word |= (uint32_t) (uint8_t) wq8[n * K + c * 64 + 4 * w + j] << (8 * j);
++                    wq[((n / 16) * nch + c) * 256 + w * 16 + (n % 16)] = word;
++                }
++        std::vector<uint32_t> wp(wq.size());
++        for (size_t gc = 0; gc < (size_t) ng * nch; ++gc)
++            for (int b = 0; b < 4; ++b)
++                for (int i = 0; i < 8; ++i)
++                    for (int l = 0; l < 8; ++l) wp[gc * 256 + b * 64 + i * 8 + l] = wq[gc * 256 + ((b >> 1) * 8 + i) * 16 + (b & 1) * 8 + l];
++        // device
++        char * dq_ = sycl::malloc_device<char>(qd.size(), q);
++        uint32_t * dout = sycl::malloc_device<uint32_t>(wq.size(), q);
++        float * dwh = sycl::malloc_device<float>(N, q);
++        q.memcpy(dq_, qd.data(), qd.size()).wait();
++        t.run(q, dq_, rb, dwh, dout, N, K, false, 8);  // plain layout (ref); the work-group layout has its own check in h8packcheck
++        q.wait();
++        std::vector<uint32_t> got(wq.size());
++        std::vector<float> gwh(N);
++        q.memcpy(got.data(), dout, got.size() * 4); q.memcpy(gwh.data(), dwh, N * 4).wait();
++        double ew = 0; size_t d1 = 0, dbad = 0;
++        for (int64_t n = 0; n < N; ++n) ew = std::max(ew, (double) std::fabs(gwh[n] - whost[n]) / whost[n]);
++        for (size_t i = 0; i < wp.size(); ++i)
++            for (int b = 0; b < 4; ++b) {
++                const int g = (int8_t) ((got[i] >> (8 * b)) & 0xff), e = (int8_t) ((wp[i] >> (8 * b)) & 0xff);
++                if (g != e) (std::abs(g - e) == 1 ? d1 : dbad)++;
++            }
++        const bool ok = ew < 2e-3 && dbad == 0 && d1 * 100 < wp.size() * 4;  // (the host rounds through half once, the kernel through half after rotation too)
++        printf("%-8s col-scale max rel diff %.1e, packed bytes: off-by-one %zu of %zu, wrong %zu => %s\n", t.name, ew, d1, wp.size() * 4, dbad, ok ? "OK" : "FAIL");
++        fails += !ok;
++        sycl::free(dq_, q); sycl::free(dout, q); sycl::free(dwh, q);
++    }
++    // activations: acts_reg against acts_pack (itself checked against inferzero's layouts by h8packcheck)
++    for (int wgl = 0; wgl < 2; ++wgl) {
++        for (int64_t Ka : { (int64_t) 5120, (int64_t) 17408 }) {
++            const int64_t M = 300, Mp = 512;
++            std::vector<float> x(M * Ka);
++            for (auto & y : x) y = nd(rng);
++            float * dx = sycl::malloc_device<float>(x.size(), q);
++            q.memcpy(dx, x.data(), x.size() * 4).wait();
++            std::vector<uint32_t> A(Mp * Ka / 4), B(A.size());
++            std::vector<float> sa(Mp), sb(Mp);
++            uint32_t * da = sycl::malloc_device<uint32_t>(A.size(), q);
++            float * ds = sycl::malloc_device<float>(Mp, q);
++            h8::acts_pack(q, dx, ds, da, M, Mp, Ka, wgl, 32, wgl ? 8 : 4);
++            q.wait(); q.memcpy(A.data(), da, A.size() * 4); q.memcpy(sa.data(), ds, Mp * 4).wait();
++            h8::acts_reg(q, dx, ds, da, M, Mp, Ka, wgl, 32, wgl ? 8 : 4);
++            q.wait(); q.memcpy(B.data(), da, B.size() * 4); q.memcpy(sb.data(), ds, Mp * 4).wait();
++            size_t d1 = 0, bad = 0; double es = 0;
++            for (int64_t m = 0; m < Mp; ++m) es = std::max(es, (double) std::fabs(sa[m] - sb[m]) / (sa[m] > 0 ? sa[m] : 1));
++            for (size_t i = 0; i < A.size(); ++i)
++                for (int b = 0; b < 4; ++b) {
++                    int u = (int8_t) (A[i] >> (8 * b)), w = (int8_t) (B[i] >> (8 * b));
++                    if (u != w) (std::abs(u - w) == 1 ? d1 : bad)++;
++                }
++            const bool ok = es < 1e-5 && bad == 0 && d1 * 1000 < A.size() * 4;
++            printf("acts K=%lld wgl=%d: scale diff %.1e, off-by-one %zu, wrong %zu => %s\n", (long long) Ka, wgl, es, d1, bad, ok ? "OK" : "FAIL");
++            fails += !ok;
++            sycl::free(dx, q); sycl::free(da, q); sycl::free(ds, q);
++        }
++    }
++    printf(fails ? "FUSEDCHECK FAILED\n" : "FUSEDCHECK OK\n");
++    return fails ? 1 : 0;
++}
+diff --git a/ggml/src/ggml-sycl/h8/h8packcheck.cpp b/ggml/src/ggml-sycl/h8/h8packcheck.cpp
+new file mode 100644
+index 00000000..4a636d51
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8packcheck.cpp
+@@ -0,0 +1,136 @@
++// Checks h8.hpp's rotate+quantize+pack kernels against a host model that uses inferzero's own packing loops
++// (bench/xw_peak.cpp: the plain, packed (PACKA/PACKW) and work-group (WGL) copies). Meant for the CPU OpenCL device:
++//   set ONEAPI_DEVICE_SELECTOR=opencl:cpu    (no GPU is used)
++#define _CRT_SECURE_NO_WARNINGS
++#include "h8.hpp"
++#include <array>
++#include <random>
++
++static void fwht_orth(std::vector<double> & x) {  // x.size() == 1024
++    for (size_t len = 1; len < x.size(); len <<= 1)
++        for (size_t i = 0; i < x.size(); i += 2 * len)
++            for (size_t j = i; j < i + len; ++j) { double a = x[j], b = x[j + len]; x[j] = a + b; x[j + len] = a - b; }
++    for (auto & v : x) v /= 32.0;
++}
++static int q8(double x, double inv) { long q = std::lround(std::nearbyint(x * inv)); return (int) std::max(-127L, std::min(127L, q)); }
++
++static int compare_words(const char * what, const std::vector<uint32_t> & got, const std::vector<uint32_t> & exp) {
++    size_t d1 = 0, dbad = 0;
++    for (size_t i = 0; i < exp.size(); ++i) {
++        for (int b = 0; b < 4; ++b) {
++            const int g = (int8_t) ((got[i] >> (8 * b)) & 0xff), e = (int8_t) ((exp[i] >> (8 * b)) & 0xff);
++            if (g != e) { (std::abs(g - e) == 1 ? d1 : dbad)++; }
++        }
++    }
++    printf("  %-34s %zu words: off-by-one bytes %zu (rounding ties), wrong bytes %zu  => %s\n", what, exp.size(), d1, dbad, dbad == 0 && d1 * 2000 < exp.size() * 4 ? "OK" : "FAIL");
++    return dbad == 0 && d1 * 2000 < exp.size() * 4 ? 0 : 1;
++}
++
++int main(int argc, char ** argv) {
++    sycl::queue q{ sycl::cpu_selector_v, sycl::property::queue::in_order() };
++    printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
++    const int64_t N = 256, K = 2048, M = 300;
++    std::mt19937 rng(3);
++    std::normal_distribution<float> nd(0, 1);
++    std::vector<sycl::half> W(N * K);
++    std::vector<float> X(M * K);
++    for (auto & w : W) w = sycl::half(0.05f * nd(rng));
++    for (auto & x : X) x = nd(rng) * (rng() % 97 == 0 ? 30.0f : 1.0f);
++    int fails = 0;
++    for (int variant = 0; variant < 2; ++variant) {
++        const h8::Variant & v = variant == 0 ? h8::kVariantRef : h8::kVariantBest;
++        printf("variant %s (tm %d nc %d wgx %d wgy %d wgl %d)\n", v.name, v.tm, v.nc, v.wgx, v.wgy, (int) v.wgl);
++        const int64_t Mp = h8::pad_m(v, M), nch = K / 64, ng = N / 16;
++        // ---- host model: rotated and rounded int8 values
++        std::vector<int8_t> wq8(N * K), aq8(Mp * K, 0);
++        std::vector<float> whost(N), aschost(Mp, 0.0f);
++        for (int64_t n = 0; n < N; ++n) {
++            std::vector<double> rot(K); double mx = 0;
++            for (int64_t b = 0; b < K / 1024; ++b) {
++                std::vector<double> x(1024);
++                for (int i = 0; i < 1024; ++i) x[i] = (float) W[n * K + b * 1024 + i];
++                fwht_orth(x);
++                for (int i = 0; i < 1024; ++i) { rot[b * 1024 + i] = x[i]; mx = std::max(mx, std::fabs(x[i])); }
++            }
++            whost[n] = mx > 0 ? (float) (mx / 127.0) : 1.0f;
++            for (int64_t k = 0; k < K; ++k) wq8[n * K + k] = (int8_t) q8(rot[k], 1.0 / whost[n]);
++        }
++        for (int64_t m = 0; m < M; ++m) {
++            std::vector<double> rot(K); double mx = 0;
++            for (int64_t b = 0; b < K / 1024; ++b) {
++                std::vector<double> x(1024);
++                for (int i = 0; i < 1024; ++i) x[i] = X[m * K + b * 1024 + i];
++                fwht_orth(x);
++                for (int i = 0; i < 1024; ++i) { rot[b * 1024 + i] = x[i]; mx = std::max(mx, std::fabs(x[i])); }
++            }
++            aschost[m] = mx > 0 ? (float) (mx / 127.0) : 0.0f;
++            for (int64_t k = 0; k < K; ++k) aq8[m * K + k] = (int8_t) q8(rot[k], mx > 0 ? 127.0 / mx : 0.0);
++        }
++        // ---- inferzero's layouts: wq [g][c][16 words][16 lanes], aq words [M][K/4]
++        std::vector<uint32_t> wq(ng * nch * 256), aq(Mp * K / 4);
++        for (int64_t n = 0; n < N; ++n)
++            for (int64_t c = 0; c < nch; ++c)
++                for (int w = 0; w < 16; ++w) {
++                    uint32_t word = 0;
++                    for (int j = 0; j < 4; ++j) word |= (uint32_t) (uint8_t) wq8[n * K + c * 64 + 4 * w + j] << (8 * j);
++                    wq[((n / 16) * nch + c) * 256 + w * 16 + (n % 16)] = word;
++                }
++        for (int64_t m = 0; m < Mp; ++m)
++            for (int64_t i = 0; i < K / 4; ++i) {
++                uint32_t word = 0;
++                for (int j = 0; j < 4; ++j) word |= (uint32_t) (uint8_t) aq8[m * K + 4 * i + j] << (8 * j);
++                aq[m * (K / 4) + i] = word;
++            }
++        std::vector<uint32_t> ap(aq.size()), wp(wq.size());
++        for (int64_t m = 0; m < Mp; ++m)
++            for (int64_t c = 0; c < nch; ++c)
++                for (int h = 0; h < 2; ++h)
++                    for (int l = 0; l < 8; ++l)
++                        ap[((m / 8) * nch + c) * 128 + h * 64 + (m % 8) * 8 + l] = aq[(m * K + c * 64 + h * 32 + 4 * l) / 4];
++        for (size_t gc = 0; gc < (size_t) ng * nch; ++gc)
++            for (int b = 0; b < 4; ++b)
++                for (int i = 0; i < 8; ++i)
++                    for (int l = 0; l < 8; ++l) wp[gc * 256 + b * 64 + i * 8 + l] = wq[gc * 256 + ((b >> 1) * 8 + i) * 16 + (b & 1) * 8 + l];
++        std::vector<uint32_t> expA = ap, expW = wp;
++        if (v.wgl) {
++            const int tg = v.tm / 8, ua = v.wgy * tg * 2, ub = v.wgx * v.nc * 4;
++            std::vector<uint32_t> ga(ap.size()), gb(wp.size());
++            for (int r = 0; r < Mp / (v.tm * v.wgy); ++r)
++                for (int c = 0; c < nch; ++c)
++                    for (int u = 0; u < ua; ++u)
++                        memcpy(&ga[(((size_t) r * nch + c) * ua + u) * 64], &ap[(((size_t) r * v.wgy * tg + u / 2) * nch + c) * 128 + (u & 1) * 64], 256);
++            for (int cbk = 0; cbk < N / (16 * v.nc * v.wgx); ++cbk)
++                for (int c = 0; c < nch; ++c)
++                    for (int u = 0; u < ub; ++u)
++                        memcpy(&gb[(((size_t) cbk * nch + c) * ub + u) * 64], &wp[(((size_t) cbk * v.wgx * v.nc + u / 4) * nch + c) * 256 + (u & 3) * 64], 256);
++            expA = ga; expW = gb;
++        }
++        // ---- my kernels
++        sycl::half * dW = sycl::malloc_device<sycl::half>(N * K, q);
++        float * dX = sycl::malloc_device<float>(M * K, q);
++        h8::Scratch s;
++        s.wq = (uint32_t *) sycl::malloc_device<char>(h8::wq_bytes(N, K), q);
++        s.wh = sycl::malloc_device<float>(N, q);
++        s.aq = (uint32_t *) sycl::malloc_device<char>(h8::aq_bytes(v, M, K), q);
++        s.asc = sycl::malloc_device<float>(Mp, q);
++        q.memcpy(dW, W.data(), W.size() * 2); q.memcpy(dX, X.data(), X.size() * 4).wait();
++        h8::weights_colscale(q, dW, s.wh, N, K);
++        h8::weights_pack(q, dW, s.wh, s.wq, N, K, v.wgl, v.wgx * v.nc);
++        h8::acts_pack(q, dX, s.asc, s.aq, M, Mp, K, v.wgl, v.tm, v.wgy);
++        q.wait();
++        std::vector<uint32_t> gotW(expW.size()), gotA(expA.size());
++        std::vector<float> gwh(N), gasc(Mp);
++        q.memcpy(gotW.data(), s.wq, gotW.size() * 4); q.memcpy(gotA.data(), s.aq, gotA.size() * 4);
++        q.memcpy(gwh.data(), s.wh, N * 4); q.memcpy(gasc.data(), s.asc, Mp * 4).wait();
++        double ew = 0, ea = 0;
++        for (int64_t n = 0; n < N; ++n) ew = std::max(ew, (double) std::fabs(gwh[n] - whost[n]) / whost[n]);
++        for (int64_t m = 0; m < Mp; ++m) ea = std::max(ea, aschost[m] > 0 ? (double) std::fabs(gasc[m] - aschost[m]) / aschost[m] : (double) std::fabs(gasc[m]));
++        printf("  column scales: max rel diff %.2e; token scales: max rel diff %.2e => %s\n", ew, ea, ew < 1e-4 && ea < 1e-4 ? "OK" : "FAIL");
++        fails += !(ew < 1e-4 && ea < 1e-4);
++        fails += compare_words("weights (packed, per inferzero)", gotW, expW);
++        fails += compare_words("activations (packed, per inferzero)", gotA, expA);
++        sycl::free(dW, q); sycl::free(dX, q); sycl::free(s.wq, q); sycl::free(s.wh, q); sycl::free(s.aq, q); sycl::free(s.asc, q);
++    }
++    printf(fails ? "PACKCHECK FAILED\n" : "PACKCHECK OK\n");
++    return fails ? 1 : 0;
++}
+diff --git a/ggml/src/ggml-sycl/h8/h8test.cpp b/ggml/src/ggml-sycl/h8/h8test.cpp
+new file mode 100644
+index 00000000..3416f6f4
+--- /dev/null
++++ b/ggml/src/ggml-sycl/h8/h8test.cpp
+@@ -0,0 +1,198 @@
++// Standalone test and benchmark of the H8 int8 DPAS prompt GEMM (h8.hpp) against an fp64 CPU reference.
++// No model, no ggml. Needs the SPIR-V files from build_spv.bat.
++//
++// usage: h8test.exe [--dir DIR_WITH_SPV] [--variant ref|best] [--cases small|full|MxNxK] [--iters 5]
++//   small: three small shapes (a few seconds, run this first)
++//   full : the 27B's FFN gate/up (1024 x 17408 x 5120), down (1024 x 5120 x 17408, K split in pieces), a ragged M
++// Run it under a RAM guard (IGC's JIT compile of gemm_xw8 can use several GB the first time).
++#include "h8.hpp"
++
++#include <array>
++#define _CRT_SECURE_NO_WARNINGS
++#include <chrono>
++#include <map>
++#include <random>
++
++using clk = std::chrono::steady_clock;
++
++struct Timer {
++    sycl::queue * q;
++    clk::time_point last;
++    std::map<std::string, double> ms;
++    static void stage(const char * name, void * user) {
++        Timer * t = (Timer *) user;
++        t->q->wait();
++        const auto now = clk::now();
++        t->ms[name] += std::chrono::duration<double, std::milli>(now - t->last).count();
++        t->last = clk::now();
++    }
++};
++
++static bool run_case(sycl::queue & q, h8::Gemm & g, int64_t M, int64_t N, int64_t K, int iters) {
++    const h8::Variant & v = g.v;
++    if (!h8::eligible(v, N, K)) {
++        printf("case %ldx%ldx%ld: not eligible (N must be a multiple of %d, K of %d)\n", (long) M, (long) N, (long) K, 16 * v.nc * v.wgx, h8::HB);
++        return false;
++    }
++    printf("case M=%ld N=%ld K=%ld (variant %s, Mpad %ld)\n", (long) M, (long) N, (long) K, v.name, (long) h8::pad_m(v, M));
++    std::mt19937 rng(7);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    // weights ~ N(0, 0.02) with a few outlier input channels; activations ~ N(0, 1) with a few huge channels (as in LLMs)
++    std::vector<sycl::half> Wh((size_t) N * K);
++    std::vector<float> Wf((size_t) N * K);
++    std::vector<char> woutlier(K, 0), aoutlier(K, 0);
++    for (int i = 0; i < 6; ++i) { woutlier[rng() % K] = 1; aoutlier[rng() % K] = 1; }
++    for (int64_t n = 0; n < N; ++n) {
++        for (int64_t k = 0; k < K; ++k) {
++            float x = 0.02f * nd(rng) * (woutlier[k] ? 8.0f : 1.0f);
++            Wh[n * K + k] = sycl::half(x);
++            Wf[n * K + k] = (float) Wh[n * K + k];
++        }
++    }
++    std::vector<float> X((size_t) M * K);
++    for (int64_t m = 0; m < M; ++m) {
++        for (int64_t k = 0; k < K; ++k) {
++            X[m * K + k] = nd(rng) * (aoutlier[k] ? 25.0f : 1.0f);
++        }
++    }
++    const int64_t ldc  = N + 16;  // a row stride that is not N: tests ldc
++    sycl::half * dW   = sycl::malloc_device<sycl::half>((size_t) N * K, q);
++    float *      dX   = sycl::malloc_device<float>((size_t) M * K, q);
++    const size_t csz  = (size_t) (M + 8) * ldc;  // 8 guard rows after the result
++    float *      dC   = sycl::malloc_device<float>(csz, q);
++    h8::Scratch  s;
++    const int64_t Mp  = h8::pad_m(v, M);
++    s.wq   = (uint32_t *) sycl::malloc_device<char>(h8::wq_bytes(N, K), q);
++    s.wh   = sycl::malloc_device<float>(N, q);
++    s.aq   = (uint32_t *) sycl::malloc_device<char>(h8::aq_bytes(v, M, K), q);
++    s.asc  = sycl::malloc_device<float>(Mp, q);
++    s.ctmp = Mp == M ? nullptr : sycl::malloc_device<float>((size_t) Mp * N, q);
++    q.memcpy(dW, Wh.data(), Wh.size() * sizeof(sycl::half));
++    q.memcpy(dX, X.data(), X.size() * sizeof(float));
++    std::vector<float> sentinel(csz, 12345.0f);
++    q.memcpy(dC, sentinel.data(), csz * sizeof(float)).wait();
++
++    Timer tm{ &q, clk::now(), {} };
++    h8::Hooks hk{ Timer::stage, &tm };
++    // first run: includes the kernels' JIT (not timed); then the checked run
++    h8::mul_mat(g, q, dW, dX, dC, M, N, K, ldc, s);
++    q.wait();
++    std::vector<float> C(csz);
++    q.memcpy(C.data(), dC, csz * sizeof(float)).wait();
++
++    // reference on a few tokens (first, last, and spread), double accumulation
++    std::vector<int64_t> toks = { 0, M - 1, M / 2, M / 3, M / 7, 1, M - 2, M / 5 };
++    toks.resize(std::min<size_t>(toks.size(), (size_t) M));
++    double se = 0, sr = 0, worst = 0;
++    bool finite = true;
++    for (int64_t t : toks) {
++        for (int64_t n = 0; n < N; ++n) {
++            double acc = 0;
++            const float * w = &Wf[n * K];
++            const float * x = &X[t * K];
++            for (int64_t k = 0; k < K; ++k) {
++                acc += (double) x[k] * w[k];
++            }
++            const double c = C[t * ldc + n];
++            if (!std::isfinite(c)) {
++                finite = false;
++            }
++            se += (c - acc) * (c - acc);
++            sr += acc * acc;
++            worst = std::max(worst, std::fabs(c - acc));
++        }
++    }
++    const double rms_ref = std::sqrt(sr / (toks.size() * N));
++    const double rel     = std::sqrt(se / sr);
++    bool guard_ok = true;
++    for (int64_t r = M; r < M + 8; ++r) {
++        for (int64_t n = 0; n < ldc; ++n) {
++            guard_ok &= C[r * ldc + n] == 12345.0f;
++        }
++    }
++    // the ldc padding columns of written rows must be untouched too
++    for (int64_t m = 0; m < M; ++m) {
++        for (int64_t n = N; n < ldc; ++n) {
++            guard_ok &= C[m * ldc + n] == 12345.0f;
++        }
++    }
++    const bool ok = finite && guard_ok && rel < 0.03;
++    printf("  check on %zu tokens: relative RMS error %.4f  worst abs %.4f (ref rms %.4f)  finite=%d untouched-outside=%d  => %s\n", toks.size(), rel, worst,
++           rms_ref, (int) finite, (int) guard_ok, ok ? "OK" : "FAIL");
++
++    if (ok && iters > 0) {
++        tm.ms.clear();
++        tm.last = clk::now();
++        for (int i = 0; i < iters; ++i) {
++            h8::mul_mat(g, q, dW, dX, dC, M, N, K, ldc, s, false, &hk);
++        }
++        double tot = 0;
++        for (auto & kv : tm.ms) {
++            tot += kv.second;
++        }
++        printf("  per call (median of means over %d, queue waited after each stage):", iters);
++        for (auto & kv : tm.ms) {
++            printf("  %s %.2f ms", kv.first.c_str(), kv.second / iters);
++        }
++        printf("  | total %.2f ms\n", tot / iters);
++        const double gemm_ms = tm.ms["gemm"] / iters;
++        printf("  GEMM alone: %.1f TOPS (2*M*N*K / gemm time, padded M %ld: %.1f TOPS)\n", 2.0 * M * N * K / gemm_ms / 1e9, (long) h8::pad_m(v, M),
++               2.0 * h8::pad_m(v, M) * N * K / gemm_ms / 1e9);
++        const double overhead = (tot / iters) - gemm_ms;
++        printf("  conversion overhead (weights+acts pack, copy): %.2f ms = %.0f%% of the GEMM\n", overhead, 100.0 * overhead / gemm_ms);
++        // steady state with the weights already packed (a cache across calls would give this)
++        tm.ms.clear();
++        tm.last = clk::now();
++        for (int i = 0; i < iters; ++i) {
++            h8::mul_mat(g, q, dW, dX, dC, M, N, K, ldc, s, true, &hk);
++        }
++        double t2 = 0;
++        for (auto & kv : tm.ms) {
++            t2 += kv.second;
++        }
++        printf("  with the weights already packed: total %.2f ms per call\n", t2 / iters);
++    }
++    sycl::free(dW, q); sycl::free(dX, q); sycl::free(dC, q);
++    sycl::free(s.wq, q); sycl::free(s.wh, q); sycl::free(s.aq, q); sycl::free(s.asc, q);
++    if (s.ctmp) sycl::free(s.ctmp, q);
++    return ok;
++}
++
++int main(int argc, char ** argv) {
++    std::string dir = ".", cases = "small", var = "ref";
++    int iters = 5;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        if (a == "--dir" && i + 1 < argc) dir = argv[++i];
++        else if (a == "--variant" && i + 1 < argc) var = argv[++i];
++        else if (a == "--cases" && i + 1 < argc) cases = argv[++i];
++        else if (a == "--iters" && i + 1 < argc) iters = atoi(argv[++i]);
++    }
++    sycl::queue q{ sycl::gpu_selector_v, sycl::property::queue::in_order() };
++    printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
++    h8::Gemm g;
++    if (!h8::init(g, q, dir, *h8::find_variant(var.c_str()))) {
++        printf("init FAILED: %s\n", g.info.c_str());
++        return 2;
++    }
++    printf("init ok: %s\n", g.info.c_str());
++    std::vector<std::array<int64_t, 3>> list;
++    if (cases == "small") {
++        list = { { 128, 128, 1024 }, { 200, 256, 2048 }, { 1000, 2048, 5120 } };
++    } else if (cases == "full") {
++        list = { { 1024, 17408, 5120 }, { 1024, 5120, 17408 }, { 1000, 6144, 5120 } };
++    } else {
++        int64_t m, n, k;
++        if (sscanf(cases.c_str(), "%lldx%lldx%lld", (long long*)&m, (long long*)&n, (long long*)&k) == 3) list = { { m, n, k } };
++    }
++    bool all = true;
++    for (auto & c : list) {
++        all &= run_case(q, g, c[0], c[1], c[2], cases == "small" ? 0 : iters);
++        if (!all) {
++            printf("stopping at the first failure\n");
++            break;
++        }
++    }
++    printf(all ? "ALL OK\n" : "FAILED\n");
++    return all ? 0 : 1;
++}

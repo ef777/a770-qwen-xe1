@@ -41,15 +41,34 @@ git checkout 889edf43
 git apply path	oâ-full-vs-upstream-889edf43.patch
 ```
 
-## Influence: inferzero
+## XE5 H8 (experimental): int8 prompt GEMM, from inferzero
 
-We were influenced by [inferzero](https://github.com/rizagp/inferzero) (Apache-2.0). Its A770
-results showed that this card can do much more prefill than we were getting, and its approach (int8
-DPAS GEMM on Hadamard-rotated weights and activations) is what we are now experimenting with in a
-follow-up branch. **The XE2 patch here contains no inferzero code**; that experimental work is not
-published in this repository yet. Its changelog also prompted us to re-measure the MTP draft count:
-in one short code-generation test on the experimental build, 3 drafts instead of 2 went from 41 to
-46 t/s.
+`patches/xe5-h8-on-top-of-xe2.patch` applies **on top of the XE2 patch**. It adds an int8 DPAS prompt GEMM on
+Hadamard-rotated operands, off unless `GGML_SYCL_H8=1`.
+
+We were influenced by [inferzero](https://github.com/rizagp/inferzero) (Apache-2.0): its A770 results showed that
+this card can do much more prefill than we were getting. The method and the GEMM kernel (`gemm_xw8.cl`, unmodified)
+are inferzero's; the license and NOTICE files are included next to them. The XE2 patch contains no inferzero code.
+Its changelog also prompted us to re-measure the MTP draft count: in one short code-generation test, 3 drafts instead
+of 2 went from 41 to 46 t/s.
+
+Qwen3.8-27B Heretic UD-IQ3_XXS, MTP, 4.8k-token prompt, short tests:
+
+| Setup | Prefill | Code generation |
+|---|---|---|
+| H8 off, ub512, 16k, 2 drafts | ~556 t/s | ~41 t/s |
+| H8 on, ub2048, 16k, 3 drafts | ~945 t/s | ~46 t/s |
+| H8 on, ub1024, 48k, 3 drafts | ~837 t/s | ~46 t/s |
+
+Part of the prefill gain is the bigger ubatch alone (H8 off at ub2048: ~793 t/s). **It spills VRAM** and gets much
+slower than H8 off with a bigger model (11.4 GiB IQ3_S at 48k) and at 80k context. Build steps, switches and
+limitations: `ggml/src/ggml-sycl/h8/README-H8.md` after applying the patch.
+
+```
+git checkout 889edf43
+git apply path	oâ-full-vs-upstream-889edf43.patch
+git apply path	oå-h8-on-top-of-xe2.patch
+```
 
 ## Results
 
