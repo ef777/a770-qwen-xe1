@@ -15,6 +15,42 @@ decoding became usable on this card. Prefill improved less (the GEMM library is 
 This is a personal, hardware-specific fork, not a polished upstream PR. Several kernels are tuned
 for Xe-HPG (DG2) and these models' shapes. Use at your own risk.
 
+## XE2 (2026-12): newer SYCL work on top of XE1
+
+`patches/xe2-full-vs-upstream-889edf43.patch` is the whole XE2 tree as one patch against the same
+upstream base (`889edf43`). Use it **instead of** the XE1 patches, not on top of them.
+
+On top of XE1 it adds:
+
+- Upstream SYCL commits picked up after XE1, among them FWHT optimizations (#29605), the fused
+  DeltaNet alpha gate (#29687), wide stores for weight dequantization (#29696), faster Q8
+  dequantization (#30775) and several flash-attention and `get_rows` fixes.
+- From [cwriter's llama.cpp fork](https://github.com/cwriter/llama.cpp): chunked Gated DeltaNet for
+  prefill (`GGML_SYCL_GDN_CHUNKED`) and fused recurrent convolution windows.
+- Fused ADD + RMS_NORM + MUL, vectorized contiguous RMS norm and a large-register-file flash
+  attention tile, by Clemens Wasser.
+
+Credit for all of those goes to their authors.
+
+Measured on the same A770 with Qwen3.8-27B Heretic UD-IQ3_XXS, 16k context, MTP 2 drafts, ub512,
+graphs on, 4.8k-token prompt (a short test, on a tree built from the XE2 commit with the experimental
+code switched off): prefill ~556 t/s, code generation ~41 t/s.
+
+```
+git checkout 889edf43
+git apply path	oâ-full-vs-upstream-889edf43.patch
+```
+
+## Influence: inferzero
+
+We were influenced by [inferzero](https://github.com/rizagp/inferzero) (Apache-2.0). Its A770
+results showed that this card can do much more prefill than we were getting, and its approach (int8
+DPAS GEMM on Hadamard-rotated weights and activations) is what we are now experimenting with in a
+follow-up branch. **The XE2 patch here contains no inferzero code**; that experimental work is not
+published in this repository yet. Its changelog also prompted us to re-measure the MTP draft count:
+in one short code-generation test on the experimental build, 3 drafts instead of 2 went from 41 to
+46 t/s.
+
 ## Results
 
 All numbers are from an A770 16 GB, Windows 11, oneAPI 2026.1, q8_0 KV cache, temperature 0
